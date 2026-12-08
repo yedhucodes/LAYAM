@@ -1,0 +1,11 @@
+# Build artifacts & caches
+backend/rust-desktop/target/
+frontend/dist/
+frontend/android/build/
+frontend/android/.gradle/
+frontend/android/app/build/
+frontend/node_modules/
+release/
+*.log
+.DS_Store
+Thumbs.db
