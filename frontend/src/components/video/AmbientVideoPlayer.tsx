@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { CSSProperties, useCallback, useEffect, useRef, useState } from "react";
-import { getApiBase } from "../../services/tauriBridge";
+import { getApiBase, isTauriRuntime } from "../../services/tauriBridge";
 import { usePlayerStore } from "../../store/playerStore";
 import { VideoQualityOption } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
@@ -135,7 +135,7 @@ export function AmbientVideoPlayer() {
   const activeYtVid = musicVideoId ?? resolvedVideoId;
   const streamUrl =
     currentTrack.video?.streamUrl ??
-    (activeYtVid
+    (activeYtVid && (!isTauriRuntime() || apiBase)
       ? `${apiBase}/api/yt/stream?id=${encodeURIComponent(activeYtVid)}&quality=${qualityHeight}`
       : undefined);
 

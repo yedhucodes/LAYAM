@@ -177,7 +177,7 @@ async fn yt_search_tracks(
 ) -> Vec<serde_json::Value> {
     let expr = format!("ytsearch{}:{}", limit.clamp(1, 15), query);
     let mut cmd = yt_dlp_async_command();
-    cmd.args(["--flat-playlist", "--dump-json", "--no-playlist", &expr]);
+    cmd.args(["--js-runtimes", "node", "--flat-playlist", "--dump-json", "--no-playlist", &expr]);
     let Ok(output) = cmd.output().await else {
         return vec![];
     };
@@ -399,34 +399,48 @@ async fn handle_connection(mut stream: TcpStream) {
 
             if let Some(max_h) = quality {
                 let vid_path = cache_dir().join(format!("{safe_id}_vid_{max_h}.mp4"));
+                let fmt = format!(
+                    "best[height<={}][ext=mp4][acodec!=none][vcodec!=none]/best[ext=mp4]/best/18",
+                    max_h.min(720)
+                );
                 if vid_path.exists() && vid_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
                     serve_file_with_range(&mut stream, &vid_path, "video/mp4", range_header.as_deref()).await;
                     return;
                 }
                 if starts_at_zero {
-                    stream_yt_dlp_stdout(
-                        &mut stream,
-                        &safe_id,
-                        &format!("best[height<={}][ext=mp4][acodec!=none][vcodec!=none]/18", max_h.min(720)),
-                        "video/mp4",
-                    )
-                    .await;
+                    // Kick off background cache for seeks while streaming immediately
+                    let bg_id = safe_id.clone();
+                    let bg_fmt = fmt.clone();
+                    let bg_path = vid_path.clone();
+                    tokio::spawn(async move {
+                        let _ = download_to_disk(&bg_id, &bg_fmt, &bg_path).await;
+                    });
+                    stream_yt_dlp_stdout(&mut stream, &safe_id, &fmt, "video/mp4").await;
+                    return;
+                }
+                if download_to_disk(&safe_id, &fmt, &vid_path).await {
+                    serve_file_with_range(&mut stream, &vid_path, "video/mp4", range_header.as_deref()).await;
                     return;
                 }
             } else {
+                let fmt = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio";
                 if let Some(cached) = find_cached_audio(&safe_id) {
                     let mime = mime_from_ext(&cached);
                     serve_file_with_range(&mut stream, &cached, mime, range_header.as_deref()).await;
                     return;
                 }
                 if starts_at_zero {
-                    stream_yt_dlp_stdout(
-                        &mut stream,
-                        &safe_id,
-                        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-                        "audio/webm",
-                    )
-                    .await;
+                    let bg_id = safe_id.clone();
+                    let bg_path = cache_dir().join(format!("{safe_id}.webm"));
+                    tokio::spawn(async move {
+                        let _ = download_to_disk(&bg_id, fmt, &bg_path).await;
+                    });
+                    stream_yt_dlp_stdout(&mut stream, &safe_id, fmt, "audio/webm").await;
+                    return;
+                }
+                let audio_path = cache_dir().join(format!("{safe_id}.webm"));
+                if download_to_disk(&safe_id, fmt, &audio_path).await {
+                    serve_file_with_range(&mut stream, &audio_path, "audio/webm", range_header.as_deref()).await;
                     return;
                 }
             }
@@ -438,6 +452,35 @@ async fn handle_connection(mut stream: TcpStream) {
     }
 }
 
+async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bool {
+    if out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return true;
+    }
+    let mut cmd = yt_dlp_async_command();
+    cmd.args([
+        "--js-runtimes",
+        "node",
+        "-N",
+        "8",
+        "-f",
+        format,
+        "--no-playlist",
+        "--no-part",
+        "-o",
+        &out_path.to_string_lossy(),
+        &format!("https://www.youtube.com/watch?v={safe_id}"),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    match cmd.status().await {
+        Ok(st) if st.success() => {
+            out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 async fn stream_yt_dlp_stdout(
     stream: &mut TcpStream,
     safe_id: &str,
@@ -446,6 +489,8 @@ async fn stream_yt_dlp_stdout(
 ) {
     let mut cmd = yt_dlp_async_command();
     cmd.args([
+        "--js-runtimes",
+        "node",
         "-f",
         format,
         "--no-playlist",
