@@ -1,0 +1,12 @@
+[package]
+name = "aether-laravel-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Laravel for Rust (laravel-rust) sync, lyrics cache, and updater backend for AETHER"
+
+[dependencies]
+laravel-rust = { version = "0.2", features = ["database-sqlite", "inertia"] }
+tokio = { version = "1.43", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["json"] }

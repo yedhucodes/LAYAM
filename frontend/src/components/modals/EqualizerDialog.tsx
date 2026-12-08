@@ -1,0 +1,147 @@
+import { X } from "lucide-react";
+import { CSSProperties, useEffect, useRef } from "react";
+import { EQ_PRESETS, usePlayerStore } from "../../store/playerStore";
+import { LiquidGlassButton } from "../glass/LiquidGlassButton";
+
+interface EqualizerDialogProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function EqualizerDialog({ open, onClose }: EqualizerDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const {
+    eqEnabled,
+    eqPresetName,
+    eqBands,
+    crossfadeSec,
+    setEqEnabled,
+    setEqBandGain,
+    applyEqPreset,
+    setCrossfadeSec,
+  } = usePlayerStore();
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      onClose={onClose}
+      aria-labelledby="eq-dialog-title"
+      className="liquid-glass rounded-3xl p-6 text-white w-full max-w-2xl border border-white/15 bg-[#0b0e16]/90"
+    >
+      <div className="flex items-center justify-between mb-5">
+        <div>
+          <h1 id="eq-dialog-title" className="text-lg font-semibold tracking-tight">
+            10-Band Parametric Equalizer & DSP
+          </h1>
+          <p className="text-xs text-white/50">
+            Real-time Rust Biquad DSP applied across Local Lossless, Spotify, and YouTube
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <LiquidGlassButton
+            variant="pill"
+            active={eqEnabled}
+            onClick={() => setEqEnabled(!eqEnabled)}
+          >
+            {eqEnabled ? "DSP Active" : "Bypassed"}
+          </LiquidGlassButton>
+          <LiquidGlassButton
+            variant="ghost"
+            onClick={onClose}
+            aria-label="Close equalizer"
+            autoFocus
+          >
+            <X className="h-4 w-4" />
+          </LiquidGlassButton>
+        </div>
+      </div>
+
+      {/* Presets */}
+      <div className="flex flex-wrap gap-2 mb-6">
+        {Object.keys(EQ_PRESETS).map((preset) => (
+          <LiquidGlassButton
+            key={preset}
+            variant="pill"
+            active={eqPresetName === preset}
+            onClick={() => applyEqPreset(preset)}
+          >
+            {preset}
+          </LiquidGlassButton>
+        ))}
+      </div>
+
+      {/* 10-Band Sliders */}
+      <div className="grid grid-cols-5 sm:grid-cols-10 gap-3 mb-6">
+        {eqBands.map((band, idx) => {
+          const style = {
+            "--attr-min": -12,
+            "--attr-max": 12,
+            "--control-value": band.gainDb,
+          } as CSSProperties;
+          return (
+            <div
+              key={band.freqHz}
+              className="flex flex-col items-center gap-2 rounded-2xl bg-white/[0.03] border border-white/10 p-2.5"
+            >
+              <span className="text-[11px] font-mono text-cyan-300">
+                {band.gainDb > 0 ? `+${band.gainDb}` : band.gainDb}dB
+              </span>
+              <input
+                type="range"
+                min={-12}
+                max={12}
+                step={0.5}
+                value={band.gainDb}
+                disabled={!eqEnabled}
+                onChange={(e) => setEqBandGain(idx, Number(e.target.value))}
+                aria-label={`${band.label} Hz gain`}
+                style={style}
+                className="liquid-slider"
+              />
+              <span className="text-[11px] text-white/55 font-medium">
+                {band.label}Hz
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Crossfade */}
+      <div className="flex items-center justify-between gap-4 rounded-2xl bg-white/[0.03] border border-white/10 px-4 py-3">
+        <div>
+          <p className="text-sm font-medium">Gapless & Crossfade</p>
+          <p className="text-xs text-white/45">
+            Smooth transition between tracks ({crossfadeSec}s)
+          </p>
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={12}
+          step={1}
+          value={crossfadeSec}
+          onChange={(e) => setCrossfadeSec(Number(e.target.value))}
+          aria-label="Crossfade duration in seconds"
+          style={
+            {
+              "--attr-min": 0,
+              "--attr-max": 12,
+              "--control-value": crossfadeSec,
+            } as CSSProperties
+          }
+          className="liquid-slider !w-44"
+        />
+      </div>
+    </dialog>
+  );
+}

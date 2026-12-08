@@ -1,0 +1,45 @@
+[package]
+name = "layam-desktop"
+version = "1.0.0"
+description = "LAYAM — Lossless Liquid Glass Player"
+authors = ["LAYAM Studio"]
+edition = "2021"
+
+[lib]
+name = "aether_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-store = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+anyhow = "1.0"
+thiserror = "2.0"
+
+# Lossless Audio Decoding & WASAPI Output
+symphonia = { version = "0.5", features = ["all"] }
+cpal = "0.15"
+ringbuf = "0.4"
+biquad = "0.4"
+rustfft = "6.2"
+
+# Local Library Tags & SQLite Cache
+lofty = "0.22"
+rusqlite = { version = "0.33", features = ["bundled"] }
+walkdir = "2.5"
+
+# Spotify Web API & YouTube Sidecar HTTP
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+# Discord Rich Presence IPC
+discord-rich-presence = "0.2"
+# Note: Enable librespot-core/playback/connect when compiling with MSVC + OpenSSL/native audio deps:
+# librespot-core = "0.6"
+# librespot-playback = "0.6"
+# librespot-connect = "0.6"
