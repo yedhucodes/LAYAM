@@ -3,6 +3,28 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn yt_dlp_command() -> Command {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("yt-dlp.exe")))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "yt-dlp".to_string());
+
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[derive(Debug, Deserialize)]
 struct YtDlpEntry {
     id: String,
@@ -28,7 +50,7 @@ pub fn resolve_spotify_to_yt(
     duration_sec: u64,
 ) -> Result<ResolvedYtRoute> {
     let query = format!("ytsearch5:{} - {} official audio", artist, title);
-    let output = Command::new("yt-dlp")
+    let output = yt_dlp_command()
         .args([
             "--dump-json",
             "--no-playlist",
@@ -89,7 +111,7 @@ pub fn resolve_spotify_to_yt(
 /// Resolves ad-free direct audio streams from YouTube using the `yt-dlp` sidecar.
 pub fn search_adfree_audio(query: &str, limit: usize) -> Result<Vec<ScannedTrack>> {
     let search_expr = format!("ytsearch{}:{}", limit.clamp(1, 10), query);
-    let output = Command::new("yt-dlp")
+    let output = yt_dlp_command()
         .args([
             "--dump-json",
             "--no-playlist",
@@ -143,7 +165,7 @@ pub fn search_adfree_audio(query: &str, limit: usize) -> Result<Vec<ScannedTrack
 /// Resolves ad-free YouTube video + audio streams (up to 1080p MP4/WebM) via `yt-dlp`.
 pub fn search_adfree_video(query: &str, limit: usize) -> Result<Vec<ScannedTrack>> {
     let search_expr = format!("ytsearch{}:{}", limit.clamp(1, 8), query);
-    let output = Command::new("yt-dlp")
+    let output = yt_dlp_command()
         .args([
             "--dump-json",
             "--no-playlist",
