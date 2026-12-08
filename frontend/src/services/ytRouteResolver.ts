@@ -1,6 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
 import { Track } from "../types/music";
-import { isTauriRuntime } from "./tauriBridge";
+import { getApiBase } from "./tauriBridge";
 
 export interface YtCandidate {
   id: string;
@@ -62,13 +61,15 @@ export async function resolveSpotifyTrackToYoutube(
   const cached = routeCache.get(track.id);
   if (cached) return cached;
 
+  const apiBase = await getApiBase();
+
   // If the track already carries a direct YouTube video ID (from live search), use it immediately
   if (track.sourceUri.startsWith("yt://")) {
     const vid = track.sourceUri.slice(5);
     if (vid) {
       const direct: ResolvedYtRoute = {
         videoId: vid,
-        streamUrl: `/api/yt/stream?id=${encodeURIComponent(vid)}`,
+        streamUrl: `${apiBase}/api/yt/stream?id=${encodeURIComponent(vid)}`,
         title: track.title,
         score: 150,
       };
@@ -77,33 +78,25 @@ export async function resolveSpotifyTrackToYoutube(
     }
   }
 
-  if (isTauriRuntime()) {
-    try {
-      const res = await invoke<ResolvedYtRoute>("resolve_spotify_to_yt", {
-        artist: track.artist,
-        title: track.title,
-        durationSec: track.durationSec,
-      });
-      routeCache.set(track.id, res);
-      return res;
-    } catch {
-      return null;
-    }
-  }
-
-  // Browser preview: query Vite / Laravel-for-Rust /api/yt/resolve
+  // Query Vite / Rust local media server /api/yt/resolve
   try {
     const params = new URLSearchParams({
       artist: track.artist,
       title: track.title,
       duration: String(track.durationSec),
     });
-    const resp = await fetch(`/api/yt/resolve?${params.toString()}`);
+    const resp = await fetch(`${apiBase}/api/yt/resolve?${params.toString()}`);
     if (!resp.ok) return null;
     const data = (await resp.json()) as ResolvedYtRoute;
     if (data?.streamUrl) {
-      routeCache.set(track.id, data);
-      return data;
+      const fullRoute: ResolvedYtRoute = {
+        ...data,
+        streamUrl: data.streamUrl.startsWith("http")
+          ? data.streamUrl
+          : `${apiBase}${data.streamUrl}`,
+      };
+      routeCache.set(track.id, fullRoute);
+      return fullRoute;
     }
   } catch {
     return null;

@@ -9,15 +9,26 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn yt_dlp_command() -> Command {
-    let bin = std::env::current_exe()
+fn resolve_yt_dlp_bin() -> String {
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|dir| dir.join("yt-dlp.exe")))
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "yt-dlp".to_string());
+        .unwrap_or_else(|| "yt-dlp".to_string())
+}
 
-    let mut cmd = Command::new(bin);
+fn yt_dlp_command() -> Command {
+    let mut cmd = Command::new(resolve_yt_dlp_bin());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn yt_dlp_async_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(resolve_yt_dlp_bin());
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -113,10 +124,9 @@ pub fn search_adfree_audio(query: &str, limit: usize) -> Result<Vec<ScannedTrack
     let search_expr = format!("ytsearch{}:{}", limit.clamp(1, 10), query);
     let output = yt_dlp_command()
         .args([
+            "--flat-playlist",
             "--dump-json",
             "--no-playlist",
-            "--format",
-            "bestaudio[ext=webm]/bestaudio",
             &search_expr,
         ])
         .output()
@@ -147,7 +157,7 @@ pub fn search_adfree_audio(query: &str, limit: usize) -> Result<Vec<ScannedTrack
                     "#8b5cf6".to_string(),
                 ],
                 source: "youtube".to_string(),
-                source_uri: entry.url.unwrap_or_else(|| format!("yt://{}", entry.id)),
+                source_uri: format!("yt://{}", entry.id),
                 quality: ScannedQuality {
                     codec: "OPUS".to_string(),
                     bit_depth: None,
@@ -201,7 +211,7 @@ pub fn search_adfree_video(query: &str, limit: usize) -> Result<Vec<ScannedTrack
                     "#38bdf8".to_string(),
                 ],
                 source: "youtube".to_string(),
-                source_uri: entry.url.unwrap_or_else(|| format!("yt://{}", entry.id)),
+                source_uri: format!("yt://{}", entry.id),
                 quality: ScannedQuality {
                     codec: "H.264/OPUS".to_string(),
                     bit_depth: None,

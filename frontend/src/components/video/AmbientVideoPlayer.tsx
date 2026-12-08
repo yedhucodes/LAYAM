@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import { getApiBase } from "../../services/tauriBridge";
 import { usePlayerStore } from "../../store/playerStore";
 import { VideoQualityOption } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
@@ -76,6 +77,11 @@ export function AmbientVideoPlayer() {
   const [showHelp, setShowHelp] = useState(false);
   const [videoBuffering, setVideoBuffering] = useState(true);
   const [musicVideoId, setMusicVideoId] = useState<string | null>(null);
+  const [apiBase, setApiBase] = useState("");
+
+  useEffect(() => {
+    void getApiBase().then(setApiBase);
+  }, []);
   const [hudText, setHudText] = useState<string | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const [localTime, setLocalTime] = useState(0);
@@ -95,7 +101,8 @@ export function AmbientVideoPlayer() {
       title: currentTrack.title,
       duration: String(currentTrack.durationSec),
     });
-    fetch(`/api/yt/resolve-video?${params.toString()}`)
+    getApiBase()
+      .then((base) => fetch(`${base}/api/yt/resolve-video?${params.toString()}`))
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { videoId?: string } | null) => {
         if (!cancelled) {
@@ -129,7 +136,7 @@ export function AmbientVideoPlayer() {
   const streamUrl =
     currentTrack.video?.streamUrl ??
     (activeYtVid
-      ? `/api/yt/stream?id=${encodeURIComponent(activeYtVid)}&quality=${qualityHeight}`
+      ? `${apiBase}/api/yt/stream?id=${encodeURIComponent(activeYtVid)}&quality=${qualityHeight}`
       : undefined);
 
   // Sync manual seeks (e.g. bottom dock scrubber or lyrics tap) into <video>

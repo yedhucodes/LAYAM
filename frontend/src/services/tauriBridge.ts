@@ -8,6 +8,18 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+let cachedApiBase: string | null = null;
+export async function getApiBase(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  if (cachedApiBase !== null) return cachedApiBase;
+  try {
+    cachedApiBase = await invoke<string>("get_local_stream_base");
+    return cachedApiBase;
+  } catch {
+    return "";
+  }
+}
+
 export async function nativeMinimizeWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await getCurrentWindow().minimize();

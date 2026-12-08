@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod discord_rpc;
 pub mod library;
+pub mod media_server;
 pub mod spotify;
 pub mod youtube;
 
@@ -13,6 +14,7 @@ use tauri::{AppHandle, State};
 pub struct AppState {
     pub audio: Mutex<AudioEngine>,
     pub discord_rpc: Mutex<DiscordRpcManager>,
+    pub media_port: u16,
 }
 
 #[tauri::command]
@@ -100,10 +102,16 @@ fn discord_rpc_clear(state: State<'_, AppState>) -> Result<(), String> {
     rpc.clear()
 }
 
+#[tauri::command]
+fn get_local_stream_base(state: State<'_, AppState>) -> String {
+    format!("http://127.0.0.1:{}", state.media_port)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cache_dir = std::env::temp_dir().join("glarva-audio-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
+    let media_port = tauri::async_runtime::block_on(media_server::start_media_server());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -111,6 +119,7 @@ pub fn run() {
         .manage(AppState {
             audio: Mutex::new(AudioEngine::new()),
             discord_rpc: Mutex::new(DiscordRpcManager::new()),
+            media_port,
         })
         .invoke_handler(tauri::generate_handler![
             play_track,
@@ -122,7 +131,8 @@ pub fn run() {
             search_youtube_video_adfree,
             resolve_spotify_to_yt,
             discord_rpc_update,
-            discord_rpc_clear
+            discord_rpc_clear,
+            get_local_stream_base
         ])
         .build(tauri::generate_context!())
         .expect("error while building GLARVA.ly desktop")

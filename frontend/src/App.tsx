@@ -45,13 +45,13 @@ import {
   fetchSpotifyLibrary,
 } from "./services/spotifyAuth";
 import {
+  getApiBase,
   isTauriRuntime,
   nativeCloseWindow,
   nativeMinimizeWindow,
   nativePickFolder,
   nativePlayTrack,
   nativeScanLosslessFolder,
-  nativeSearchYoutube,
   nativeSetEq,
   nativeToggleMaximizeWindow,
 } from "./services/tauriBridge";
@@ -135,7 +135,6 @@ export default function App() {
     ambientEdgeColors,
     extractedPalette,
     spotifyClientId,
-    routeSpotifyViaYoutube,
     resolvedStreamUrl,
     volume,
     muted,
@@ -202,9 +201,10 @@ export default function App() {
 
   // Hydrate live trending music on fresh start (zero demo data)
   useEffect(() => {
-    if (tracks.length > 0 || isTauriRuntime()) return;
+    if (tracks.length > 0) return;
     let cancelled = false;
-    fetch("/api/yt/home")
+    getApiBase()
+      .then((base) => fetch(`${base}/api/yt/home`))
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { tracks?: Track[] } | null) => {
         if (!cancelled && data?.tracks?.length) {
@@ -220,7 +220,6 @@ export default function App() {
   // Fetch & score genre-based Spotify-style recommendations
   const genresKey = selectedGenres.join(",");
   useEffect(() => {
-    if (isTauriRuntime()) return;
     let cancelled = false;
     setLoadingDiscover(true);
     const topArtists = Object.entries(artistWeights)
@@ -233,7 +232,8 @@ export default function App() {
     if (genresKey) params.set("genres", genresKey);
     if (topArtists.length > 0) params.set("artists", topArtists.join(","));
 
-    fetch(`/api/yt/discover?${params.toString()}`)
+    getApiBase()
+      .then((base) => fetch(`${base}/api/yt/discover?${params.toString()}`))
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { tracks?: Array<Track & { genreTag?: string }> } | null) => {
         if (!cancelled && data?.tracks?.length) {
@@ -254,7 +254,6 @@ export default function App() {
   useEffect(() => {
     if (
       !autoplayEnabled ||
-      isTauriRuntime() ||
       currentTrack.id === "empty-idle" ||
       queue.length === 0
     ) {
@@ -272,7 +271,8 @@ export default function App() {
       title: currentTrack.title,
       artist: currentTrack.artist,
     });
-    fetch(`/api/yt/related?${params.toString()}`)
+    getApiBase()
+      .then((base) => fetch(`${base}/api/yt/related?${params.toString()}`))
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { tracks?: Track[] } | null) => {
         if (!cancelled && data?.tracks?.length) {
@@ -287,11 +287,8 @@ export default function App() {
   }, [autoplayEnabled, currentTrack.id, queue.length, appendAutoplayTracks]);
 
   const handleStartSongRadio = async (seed: Track) => {
-    if (isTauriRuntime()) {
-      void handleSelectTrack(seed);
-      return;
-    }
     try {
+      const base = await getApiBase();
       const ytId = seed.sourceUri.startsWith("yt://")
         ? seed.sourceUri.replace("yt://", "")
         : "";
@@ -300,7 +297,7 @@ export default function App() {
         title: seed.title,
         artist: seed.artist,
       });
-      const resp = await fetch(`/api/yt/related?${params.toString()}`);
+      const resp = await fetch(`${base}/api/yt/related?${params.toString()}`);
       const data = resp.ok ? ((await resp.json()) as { tracks?: Track[] }) : null;
       const radioTracks = data?.tracks ?? [];
       startSongRadio(seed, radioTracks);
@@ -325,14 +322,10 @@ export default function App() {
     setSearchingOnline(true);
     const timer = window.setTimeout(async () => {
       try {
-        if (isTauriRuntime()) {
-          const ytResults = await nativeSearchYoutube(q);
-          if (!cancelled) setSearchResults(ytResults);
-        } else {
-          const resp = await fetch(`/api/yt/search?q=${encodeURIComponent(q)}`);
-          const data = (await resp.json()) as { tracks?: Track[] };
-          if (!cancelled) setSearchResults(data.tracks ?? []);
-        }
+        const base = await getApiBase();
+        const resp = await fetch(`${base}/api/yt/search?q=${encodeURIComponent(q)}`);
+        const data = (await resp.json()) as { tracks?: Track[] };
+        if (!cancelled) setSearchResults(data.tracks ?? []);
       } catch {
         if (!cancelled) setSearchResults([]);
       } finally {
@@ -634,20 +627,7 @@ export default function App() {
   const handleSelectTrack = async (track: Track) => {
     playTrack(track);
     if (track.mediaKind === "video") return;
-    if (isTauriRuntime()) {
-      if (track.source === "spotify" && routeSpotifyViaYoutube) {
-        setRoutingState("resolving", null, null);
-        const resolved = await resolveSpotifyTrackToYoutube(track);
-        if (resolved?.streamUrl) {
-          setRoutingState("routed", resolved.streamUrl, resolved.videoId);
-          await nativePlayTrack(
-            { ...track, source: "youtube", sourceUri: resolved.streamUrl },
-            wasapiExclusive
-          );
-          return;
-        }
-        setRoutingState("fallback", null, null);
-      }
+    if (isTauriRuntime() && track.source === "local") {
       await nativePlayTrack(track, wasapiExclusive);
     }
   };
@@ -658,14 +638,10 @@ export default function App() {
     setActiveView("home");
     setSearchingOnline(true);
     try {
-      if (isTauriRuntime()) {
-        const ytResults = await nativeSearchYoutube(q);
-        setSearchResults(ytResults);
-      } else {
-        const resp = await fetch(`/api/yt/search?q=${encodeURIComponent(q)}`);
-        const data = (await resp.json()) as { tracks?: Track[] };
-        setSearchResults(data.tracks ?? []);
-      }
+      const base = await getApiBase();
+      const resp = await fetch(`${base}/api/yt/search?q=${encodeURIComponent(q)}`);
+      const data = (await resp.json()) as { tracks?: Track[] };
+      setSearchResults(data.tracks ?? []);
     } finally {
       setSearchingOnline(false);
     }
