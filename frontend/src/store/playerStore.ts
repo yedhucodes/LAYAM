@@ -67,6 +67,8 @@ export const EMPTY_PLACEHOLDER_TRACK: Track = {
 
 interface PlayerStore {
   activeView: ActiveView;
+  viewHistory: ActiveView[];
+  viewHistoryIndex: number;
   tracks: Track[];
   playlists: Playlist[];
   queue: Track[];
@@ -125,6 +127,8 @@ interface PlayerStore {
   totalPlaysCount: number;
 
   setActiveView: (view: ActiveView) => void;
+  goBackView: () => void;
+  goForwardView: () => void;
   setSearchQuery: (q: string) => void;
   setRightPanelOpen: (open: boolean) => void;
   setRightPanelTab: (tab: "connect" | "queue") => void;
@@ -205,6 +209,8 @@ export const usePlayerStore = create<PlayerStore>()(
   persist(
     (set, get) => ({
       activeView: "home",
+      viewHistory: ["home"],
+      viewHistoryIndex: 0,
       tracks: [],
       playlists: [],
       queue: [],
@@ -282,7 +288,35 @@ export const usePlayerStore = create<PlayerStore>()(
       totalListeningSec: 0,
       totalPlaysCount: 0,
 
-      setActiveView: (view) => set({ activeView: view }),
+      setActiveView: (view) =>
+        set((s) => {
+          if (s.activeView === view) return s;
+          const sliced = s.viewHistory.slice(0, s.viewHistoryIndex + 1);
+          const nextHist = [...sliced, view].slice(-20);
+          return {
+            activeView: view,
+            viewHistory: nextHist,
+            viewHistoryIndex: nextHist.length - 1,
+          };
+        }),
+      goBackView: () =>
+        set((s) => {
+          if (s.viewHistoryIndex <= 0) return s;
+          const nextIdx = s.viewHistoryIndex - 1;
+          return {
+            activeView: s.viewHistory[nextIdx],
+            viewHistoryIndex: nextIdx,
+          };
+        }),
+      goForwardView: () =>
+        set((s) => {
+          if (s.viewHistoryIndex >= s.viewHistory.length - 1) return s;
+          const nextIdx = s.viewHistoryIndex + 1;
+          return {
+            activeView: s.viewHistory[nextIdx],
+            viewHistoryIndex: nextIdx,
+          };
+        }),
       setSearchQuery: (q) => set({ searchQuery: q }),
       setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
       setRightPanelTab: (tab) => set({ rightPanelTab: tab, rightPanelOpen: true }),

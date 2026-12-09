@@ -1,0 +1,240 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (LAYAM Optional Cloud Sync)
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (must match request.auth.uid)
+    // Fields:
+    //   - uid: string (optional, immutable, must equal userId if present)
+    //   - displayName: string (optional, 1..120 chars)
+    //   - email: string (optional, valid email, <= 254 chars)
+    //   - photoURL: string (optional, valid http/https URL, <= 512 chars)
+    //   - createdAt: timestamp | int >= 0 (optional, immutable)
+    //   - updatedAt: timestamp | int >= 0 (required)
+    //
+    // Subcollection: users/{userId}/preferences
+    // Document ID: {docId}
+    // Fields:
+    //   - selectedGenres: list (optional, <= 20 items)
+    //   - theme: string (optional, <= 32 chars)
+    //   - audioQuality: string (optional, <= 32 chars)
+    //   - crossfadeSeconds: int (optional, 0..30)
+    //   - autoplay: bool (optional)
+    //   - normalizeVolume: bool (optional)
+    //   - updatedAt: timestamp | int >= 0 (required)
+    //
+    // Subcollection: users/{userId}/playlists
+    // Document ID: {playlistId}
+    // Fields:
+    //   - id: string (optional, immutable, must equal playlistId, <= 128 chars)
+    //   - name: string (required, 1..120 chars)
+    //   - description: string (optional, <= 500 chars)
+    //   - trackIds: list (required, <= 500 items)
+    //   - coverUrl: string (optional, valid http/https URL, <= 512 chars)
+    //   - createdAt: timestamp | int >= 0 (optional, immutable)
+    //   - updatedAt: timestamp | int >= 0 (required)
+    //
+    // Collection: feedback
+    // Document ID: {feedbackId}
+    // Fields:
+    //   - message: string (required, 5..1000 chars)
+    //   - version: string (required, 1..32 chars)
+    //   - category: string (optional, <= 32 chars)
+    //   - platform: string (optional, <= 32 chars)
+    //   - uid: string (optional, must equal request.auth.uid when authenticated)
+    //   - createdAt: timestamp | int >= 0 (optional)
+    //
+    // Collection: app_config
+    // Document ID: {docId}
+    //   - Public read-only application configuration (no PII).
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource by path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged(data, userId) {
+      return !('uid' in data) ||
+        (data.uid is string && data.uid == userId && data.uid == request.auth.uid);
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        (('uid' in resource.data) && request.resource.data.uid == resource.data.uid);
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate URL format (must start with https:// or http://) and length
+    function isValidUrl(url, maxLen) {
+      return url is string &&
+        url.size() <= maxLen &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    // Validate email format and length
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate timestamp or non-negative integer epoch
+    function isValidTimestampOrInt(val) {
+      return val is timestamp || (val is int && val >= 0);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserDoc(data, userId) {
+      return hasOnlyAllowedFields(data, [
+          'uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['updatedAt']) &&
+        uidUnchanged(data, userId) &&
+        (!('displayName' in data) ||
+          (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120)) &&
+        (!('email' in data) || isValidEmail(data.email)) &&
+        (!('photoURL' in data) || isValidUrl(data.photoURL, 512)) &&
+        (!('createdAt' in data) || isValidTimestampOrInt(data.createdAt)) &&
+        isValidTimestampOrInt(data.updatedAt);
+    }
+
+    function isValidPreferences(data) {
+      return hasOnlyAllowedFields(data, [
+          'selectedGenres', 'theme', 'audioQuality', 'crossfadeSeconds',
+          'autoplay', 'normalizeVolume', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['updatedAt']) &&
+        (!('selectedGenres' in data) ||
+          (data.selectedGenres is list && data.selectedGenres.size() <= 20)) &&
+        (!('theme' in data) ||
+          (data.theme is string && data.theme.size() <= 32)) &&
+        (!('audioQuality' in data) ||
+          (data.audioQuality is string && data.audioQuality.size() <= 32)) &&
+        (!('crossfadeSeconds' in data) ||
+          (data.crossfadeSeconds is int && data.crossfadeSeconds >= 0 && data.crossfadeSeconds <= 30)) &&
+        (!('autoplay' in data) || data.autoplay is bool) &&
+        (!('normalizeVolume' in data) || data.normalizeVolume is bool) &&
+        isValidTimestampOrInt(data.updatedAt);
+    }
+
+    function isValidPlaylist(data, playlistId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'name', 'description', 'trackIds', 'coverUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['name', 'trackIds', 'updatedAt']) &&
+        (!('id' in data) ||
+          (data.id is string && data.id == playlistId && data.id.size() <= 128)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('description' in data) ||
+          (data.description is string && data.description.size() <= 500)) &&
+        data.trackIds is list && data.trackIds.size() <= 500 &&
+        (!('coverUrl' in data) || isValidUrl(data.coverUrl, 512)) &&
+        (!('createdAt' in data) || isValidTimestampOrInt(data.createdAt)) &&
+        isValidTimestampOrInt(data.updatedAt);
+    }
+
+    function isValidFeedback(data) {
+      return hasOnlyAllowedFields(data, [
+          'message', 'version', 'category', 'platform', 'uid', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, ['message', 'version']) &&
+        data.message is string && data.message.size() >= 5 && data.message.size() <= 1000 &&
+        data.version is string && data.version.size() >= 1 && data.version.size() <= 32 &&
+        (!('category' in data) ||
+          (data.category is string && data.category.size() <= 32)) &&
+        (!('platform' in data) ||
+          (data.platform is string && data.platform.size() <= 32)) &&
+        (!('uid' in data) ||
+          (isAuthenticated() && data.uid is string && data.uid == request.auth.uid)) &&
+        (!('createdAt' in data) || isValidTimestampOrInt(data.createdAt));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User root document (owner-only)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserDoc(request.resource.data, userId);
+      allow update: if isOwner(userId) &&
+        isValidUserDoc(request.resource.data, userId) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isOwner(userId);
+
+      // User preferences subcollection (owner-only)
+      match /preferences/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidPreferences(request.resource.data);
+        allow update: if isOwner(userId) && isValidPreferences(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      // User playlists subcollection (owner-only)
+      match /playlists/{playlistId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidPlaylist(request.resource.data, playlistId);
+        allow update: if isOwner(userId) &&
+          isValidPlaylist(request.resource.data, playlistId) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt']);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Feedback collection (authenticated or validated anonymous create; no client read/update/delete)
+    match /feedback/{feedbackId} {
+      allow read: if false;
+      allow create: if isValidFeedback(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Public read-only application configuration (explicitly requested public read, no client writes)
+    match /app_config/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Default Deny-All Rule
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

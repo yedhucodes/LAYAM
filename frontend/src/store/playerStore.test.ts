@@ -114,4 +114,21 @@ describe("playerStore", () => {
     expect(next.totalListeningSec).toBeGreaterThanOrEqual(125);
     expect(next.totalPlaysCount).toBe(initialPlays + 1);
   });
+
+  it("navigates view history forward and backward via goBackView and goForwardView", () => {
+    const store = usePlayerStore.getState();
+    store.setActiveView("home");
+    store.setActiveView("profile");
+    store.setActiveView("settings");
+    expect(usePlayerStore.getState().activeView).toBe("settings");
+
+    store.goBackView();
+    expect(usePlayerStore.getState().activeView).toBe("profile");
+
+    store.goBackView();
+    expect(usePlayerStore.getState().activeView).toBe("home");
+
+    store.goForwardView();
+    expect(usePlayerStore.getState().activeView).toBe("profile");
+  });
 });

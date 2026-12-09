@@ -49,6 +49,13 @@ fn set_volume(state: State<'_, AppState>, volume: f32) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn seek_track(state: State<'_, AppState>, position_sec: f64) -> Result<(), String> {
+    let engine = state.audio.lock().map_err(|e| e.to_string())?;
+    engine.seek_seconds(position_sec);
+    Ok(())
+}
+
+#[tauri::command]
 fn set_eq_bands(
     state: State<'_, AppState>,
     enabled: bool,
@@ -125,6 +132,7 @@ pub fn run() {
             play_track,
             set_paused,
             set_volume,
+            seek_track,
             set_eq_bands,
             scan_lossless_folder,
             search_youtube_adfree,

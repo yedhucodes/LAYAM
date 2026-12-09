@@ -55,6 +55,16 @@ export async function nativeTogglePause(paused: boolean): Promise<void> {
   await invoke("set_paused", { paused });
 }
 
+export async function nativeSetVolume(volume: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_volume", { volume });
+}
+
+export async function nativeSeek(positionSec: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("seek_track", { positionSec }).catch(() => {});
+}
+
 export async function nativeSetEq(enabled: boolean, gainsDb: number[]): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("set_eq_bands", { enabled, gainsDb });

@@ -52,8 +52,11 @@ import {
   nativePickFolder,
   nativePlayTrack,
   nativeScanLosslessFolder,
+  nativeSeek,
   nativeSetEq,
+  nativeSetVolume,
   nativeToggleMaximizeWindow,
+  nativeTogglePause,
 } from "./services/tauriBridge";
 import {
   applyWebEq,
@@ -141,6 +144,8 @@ export default function App() {
     lastSeekAt,
     eqEnabled,
     eqBands,
+    viewHistory,
+    viewHistoryIndex,
     selectedGenres,
     artistWeights,
     autoplayEnabled,
@@ -149,6 +154,8 @@ export default function App() {
     discordClientId,
     streamDurationSec,
     setActiveView,
+    goBackView,
+    goForwardView,
     setSearchQuery,
     setRightPanelOpen,
     setRightPanelTab,
@@ -194,6 +201,7 @@ export default function App() {
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [showCreatePl, setShowCreatePl] = useState(false);
   const [loadingDiscover, setLoadingDiscover] = useState(false);
+  const [uiNotice, setUiNotice] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -371,7 +379,7 @@ export default function App() {
       .catch(() => {});
   }, [spotifyClientId, mergeSpotifyLibrary]);
 
-  // Auto-resolve audio stream in browser when playing an audio track
+  // Auto-resolve audio stream when playing an audio track (guarded against rapid skips)
   useEffect(() => {
     if (!isPlaying || mediaMode === "video" || resolvedStreamUrl || !currentTrack.sourceUri) {
       return;
@@ -381,9 +389,12 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const targetTrackId = currentTrack.id;
     setRoutingState("resolving", null, null);
     resolveSpotifyTrackToYoutube(currentTrack).then((resolved) => {
-      if (cancelled) return;
+      if (cancelled || usePlayerStore.getState().currentTrack.id !== targetTrackId) {
+        return;
+      }
       if (resolved?.streamUrl) {
         setRoutingState("routed", resolved.streamUrl, resolved.videoId);
       } else {
@@ -393,7 +404,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isPlaying, mediaMode, currentTrack, resolvedStreamUrl, setRoutingState]);
+  }, [isPlaying, mediaMode, resolvedStreamUrl, currentTrack, setRoutingState]);
 
   // Sync Web Audio 10-band EQ & Native Rust EQ
   useEffect(() => {
@@ -401,6 +412,31 @@ export default function App() {
     applyWebEq(eqEnabled, gains);
     void nativeSetEq(eqEnabled, gains);
   }, [eqEnabled, eqBands]);
+
+  // Sync play/pause, volume, and seek to Rust AudioEngine when playing local files in Tauri
+  useEffect(() => {
+    if (
+      !isTauriRuntime() ||
+      currentTrack.source !== "local" ||
+      currentTrack.sourceUri.startsWith("blob:")
+    ) {
+      return;
+    }
+    void nativeTogglePause(!isPlaying);
+    void nativeSetVolume(muted ? 0 : volume);
+  }, [isPlaying, volume, muted, currentTrack.source, currentTrack.sourceUri]);
+
+  useEffect(() => {
+    if (
+      !lastSeekAt ||
+      !isTauriRuntime() ||
+      currentTrack.source !== "local" ||
+      currentTrack.sourceUri.startsWith("blob:")
+    ) {
+      return;
+    }
+    void nativeSeek(usePlayerStore.getState().positionSec);
+  }, [lastSeekAt, currentTrack.source, currentTrack.sourceUri]);
 
   // Sync resolved audio stream with <audio> playback bridge + Web Audio DSP
   useEffect(() => {
@@ -799,19 +835,19 @@ export default function App() {
           <div className="hidden md:flex items-center gap-1">
             <button
               type="button"
-              onClick={() => {
-                setSelectedPlaylistId(null);
-                setActiveView("home");
-              }}
+              onClick={goBackView}
+              disabled={viewHistoryIndex <= 0}
               aria-label="Back"
-              className="p-1.5 rounded-full bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/12 transition cursor-pointer"
+              className="p-1.5 rounded-full bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/12 disabled:opacity-35 disabled:cursor-not-allowed transition cursor-pointer"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
             <button
               type="button"
+              onClick={goForwardView}
+              disabled={viewHistoryIndex >= viewHistory.length - 1}
               aria-label="Forward"
-              className="p-1.5 rounded-full bg-white/[0.05] text-zinc-500 hover:text-white hover:bg-white/12 transition cursor-pointer"
+              className="p-1.5 rounded-full bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/12 disabled:opacity-35 disabled:cursor-not-allowed transition cursor-pointer"
             >
               <ChevronRight className="h-4 w-4" />
             </button>
@@ -1580,16 +1616,29 @@ export default function App() {
                                     </p>
                                   </div>
                                 </button>
-                                {playlists.length > 0 && (
-                                  <button
-                                    type="button"
-                                    title={`Add to ${playlists[0].name}`}
-                                    onClick={() => addTrackToPlaylist(playlists[0].id, track)}
-                                    className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
-                                  >
-                                    <ListPlus className="h-4 w-4" />
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  title={
+                                    playlists.length > 0
+                                      ? `Add to ${playlists[0].name}`
+                                      : "Create My Mix & Add"
+                                  }
+                                  onClick={() => {
+                                    if (playlists.length > 0) {
+                                      addTrackToPlaylist(playlists[0].id, track);
+                                      setUiNotice(`Added "${track.title}" to ${playlists[0].name}`);
+                                    } else {
+                                      createPlaylist("My Mix");
+                                      const created = usePlayerStore.getState().playlists[0];
+                                      if (created) addTrackToPlaylist(created.id, track);
+                                      setUiNotice(`Created "My Mix" and added "${track.title}"`);
+                                    }
+                                    window.setTimeout(() => setUiNotice(null), 2200);
+                                  }}
+                                  className="p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                                >
+                                  <ListPlus className="h-4 w-4" />
+                                </button>
                               </motion.div>
                             );
                           })
@@ -1973,6 +2022,20 @@ export default function App() {
         }}
         className="hidden"
       />
+
+      {/* Toast Notification Pill */}
+      <AnimatePresence>
+        {uiNotice && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 rounded-full bg-zinc-900/95 border border-white/15 px-4 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-xl pointer-events-none"
+          >
+            {uiNotice}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Startup Splash */}
       <AnimatePresence>

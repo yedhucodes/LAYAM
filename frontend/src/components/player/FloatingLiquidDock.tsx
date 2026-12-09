@@ -380,10 +380,17 @@ export function FloatingLiquidDock({
 
           <LiquidGlassButton
             variant="ghost"
-            onClick={() =>
-              setActiveView(activeView === "immersive" ? "home" : "immersive")
-            }
-            aria-label="Fullscreen Immersive Mode"
+            onClick={() => {
+              if (document.fullscreenElement) {
+                void document.exitFullscreen().catch(() => {});
+              } else {
+                void document.documentElement.requestFullscreen().catch(() => {
+                  setActiveView(activeView === "immersive" ? "home" : "immersive");
+                });
+              }
+            }}
+            aria-label="Toggle Fullscreen"
+            title="Toggle Fullscreen"
             className="!p-2"
           >
             <Maximize2 className="h-3.5 w-3.5" />

@@ -456,6 +456,9 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
     if out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return true;
     }
+    let part_path = out_path.with_extension("part");
+    let _ = tokio::fs::remove_file(&part_path).await;
+
     let mut cmd = yt_dlp_async_command();
     cmd.args([
         "--js-runtimes",
@@ -465,19 +468,64 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
         "-f",
         format,
         "--no-playlist",
-        "--no-part",
         "-o",
-        &out_path.to_string_lossy(),
+        &part_path.to_string_lossy(),
         &format!("https://www.youtube.com/watch?v={safe_id}"),
     ])
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
     match cmd.status().await {
-        Ok(st) if st.success() => {
-            out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        Ok(st)
+            if st.success()
+                && part_path.exists()
+                && part_path.metadata().map(|m| m.len() > 0).unwrap_or(false) =>
+        {
+            if tokio::fs::rename(&part_path, out_path).await.is_ok() {
+                prune_cache_if_needed().await;
+                return true;
+            }
+            false
         }
-        _ => false,
+        _ => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            false
+        }
+    }
+}
+
+async fn prune_cache_if_needed() {
+    let dir = cache_dir();
+    let Ok(mut entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.by_ref().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("part") {
+            continue;
+        }
+        if let Ok(meta) = p.metadata() {
+            if meta.is_file() {
+                let sz = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total_bytes += sz;
+                files.push((mtime, sz, p));
+            }
+        }
+    }
+    if files.len() <= 24 && total_bytes <= 500 * 1024 * 1024 {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, sz, p) in files {
+        if total_bytes <= 350 * 1024 * 1024 {
+            break;
+        }
+        if tokio::fs::remove_file(&p).await.is_ok() {
+            total_bytes = total_bytes.saturating_sub(sz);
+        }
     }
 }
 
