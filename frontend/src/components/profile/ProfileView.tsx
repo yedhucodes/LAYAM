@@ -18,6 +18,7 @@ import { GENRE_CATALOG } from "../../services/recommendationEngine";
 import { usePlayerStore } from "../../store/playerStore";
 import { Track } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
+import { RollingNumber } from "../glass/RollingNumber";
 
 interface ProfileViewProps {
   onSelectTrack: (track: Track) => void;
@@ -149,7 +150,7 @@ export function ProfileView({
             <Clock className="h-3.5 w-3.5 text-cyan-300" />
           </div>
           <p className="font-mono text-xl sm:text-2xl font-bold text-white">
-            {formatListeningDuration(totalListeningSec)}
+            <RollingNumber value={formatListeningDuration(totalListeningSec)} />
           </p>
           <p className="text-[11px] text-zinc-500">Active playback time</p>
         </div>
@@ -160,7 +161,7 @@ export function ProfileView({
             <Music2 className="h-3.5 w-3.5 text-emerald-300" />
           </div>
           <p className="font-mono text-xl sm:text-2xl font-bold text-white">
-            {Math.max(totalPlaysCount, playHistory.length)}
+            <RollingNumber value={Math.max(totalPlaysCount, playHistory.length)} />
           </p>
           <p className="text-[11px] text-zinc-500">
             {playHistory.length} recent unique tracks
@@ -173,7 +174,7 @@ export function ProfileView({
             <Heart className="h-3.5 w-3.5 text-pink-400" />
           </div>
           <p className="font-mono text-xl sm:text-2xl font-bold text-white">
-            {likedTracks.length}
+            <RollingNumber value={likedTracks.length} />
           </p>
           <p className="text-[11px] text-zinc-500">Saved favorites</p>
         </div>

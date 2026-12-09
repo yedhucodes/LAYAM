@@ -40,8 +40,8 @@ export function LiquidGlassButton({
       }}
       onPointerLeave={() => setSpot((s) => ({ ...s, hovering: false }))}
       whileHover={{ scale: 1.03 }}
-      whileTap={{ scale: 0.96 }}
-      transition={{ type: "spring", stiffness: 360, damping: 28, mass: 0.8 }}
+      whileTap={{ scaleX: 1.05, scaleY: 0.92 }}
+      transition={{ type: "spring", stiffness: 380, damping: 24, mass: 0.75 }}
       className={`${base} ${variants[variant]} ${
         active
           ? variant === "primary"

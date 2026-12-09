@@ -7,9 +7,19 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufR
 use tokio::net::{TcpListener, TcpStream};
 
 fn cache_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("glarva-audio-cache");
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("layam-media-cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+static IN_FLIGHT_CACHE: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn in_flight_set() -> &'static std::sync::Mutex<HashSet<String>> {
+    IN_FLIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
 fn find_cached_audio(safe_id: &str) -> Option<PathBuf> {
@@ -384,6 +394,22 @@ async fn handle_connection(mut stream: TcpStream) {
                 write_json(&mut stream, "404 Not Found", &json!({ "error": "No video found" })).await;
             }
         }
+        "/api/yt/cache/stats" => {
+            let dir = cache_dir();
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    if let Ok(m) = e.path().metadata() {
+                        if m.is_file() && e.path().extension().and_then(|x| x.to_str()) != Some("part") {
+                            count += 1;
+                            bytes += m.len();
+                        }
+                    }
+                }
+            }
+            write_json(&mut stream, "200 OK", &json!({ "files": count, "bytes": bytes, "path": dir })).await;
+        }
         "/api/yt/stream" => {
             let raw_id = params.get("id").map(|s| s.as_str()).unwrap_or("");
             let safe_id = sanitize_id(raw_id);
@@ -399,26 +425,47 @@ async fn handle_connection(mut stream: TcpStream) {
 
             if let Some(max_h) = quality {
                 let vid_path = cache_dir().join(format!("{safe_id}_vid_{max_h}.mp4"));
-                let fmt = format!(
+                let fallback_720 = cache_dir().join(format!("{safe_id}_vid_720.mp4"));
+                let stream_fmt = format!(
                     "best[height<={}][ext=mp4][acodec!=none][vcodec!=none]/best[ext=mp4]/best/18",
                     max_h.min(720)
                 );
+                let cache_fmt = if max_h > 720 {
+                    format!(
+                        "bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/18"
+                    )
+                } else {
+                    stream_fmt.clone()
+                };
                 if vid_path.exists() && vid_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
                     serve_file_with_range(&mut stream, &vid_path, "video/mp4", range_header.as_deref()).await;
                     return;
                 }
-                if starts_at_zero {
-                    // Kick off background cache for seeks while streaming immediately
+                if max_h > 720
+                    && fallback_720.exists()
+                    && fallback_720.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                {
                     let bg_id = safe_id.clone();
-                    let bg_fmt = fmt.clone();
+                    let bg_fmt = cache_fmt.clone();
                     let bg_path = vid_path.clone();
                     tokio::spawn(async move {
                         let _ = download_to_disk(&bg_id, &bg_fmt, &bg_path).await;
                     });
-                    stream_yt_dlp_stdout(&mut stream, &safe_id, &fmt, "video/mp4").await;
+                    serve_file_with_range(&mut stream, &fallback_720, "video/mp4", range_header.as_deref()).await;
                     return;
                 }
-                if download_to_disk(&safe_id, &fmt, &vid_path).await {
+                if starts_at_zero {
+                    // Kick off background cache for seeks / 1080p upgrade while streaming fMP4 immediately
+                    let bg_id = safe_id.clone();
+                    let bg_fmt = cache_fmt.clone();
+                    let bg_path = vid_path.clone();
+                    tokio::spawn(async move {
+                        let _ = download_to_disk(&bg_id, &bg_fmt, &bg_path).await;
+                    });
+                    stream_fast_start_video(&mut stream, &safe_id, &stream_fmt).await;
+                    return;
+                }
+                if download_to_disk(&safe_id, &cache_fmt, &vid_path).await {
                     serve_file_with_range(&mut stream, &vid_path, "video/mp4", range_header.as_deref()).await;
                     return;
                 }
@@ -456,6 +503,16 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
     if out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return true;
     }
+    let key = out_path.to_string_lossy().to_string();
+    {
+        let Ok(mut set) = in_flight_set().lock() else {
+            return false;
+        };
+        if set.contains(&key) {
+            return false;
+        }
+        set.insert(key.clone());
+    }
     let part_path = out_path.with_extension("part");
     let _ = tokio::fs::remove_file(&part_path).await;
 
@@ -475,7 +532,7 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
-    match cmd.status().await {
+    let res = match cmd.status().await {
         Ok(st)
             if st.success()
                 && part_path.exists()
@@ -483,15 +540,20 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
         {
             if tokio::fs::rename(&part_path, out_path).await.is_ok() {
                 prune_cache_if_needed().await;
-                return true;
+                true
+            } else {
+                false
             }
-            false
         }
         _ => {
             let _ = tokio::fs::remove_file(&part_path).await;
             false
         }
+    };
+    if let Ok(mut set) = in_flight_set().lock() {
+        set.remove(&key);
     }
+    res
 }
 
 async fn prune_cache_if_needed() {
@@ -581,6 +643,98 @@ async fn stream_yt_dlp_stdout(
         }
     }
     let _ = child.kill().await;
+}
+
+async fn stream_fast_start_video(stream: &mut TcpStream, safe_id: &str, format: &str) {
+    let mut ff_cmd = tokio::process::Command::new("ffmpeg");
+    #[cfg(target_os = "windows")]
+    ff_cmd.creation_flags(0x0800_0000);
+    ff_cmd
+        .args([
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-c",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let Ok(mut ff_child) = ff_cmd.spawn() else {
+        stream_yt_dlp_stdout(stream, safe_id, format, "video/mp4").await;
+        return;
+    };
+
+    let mut yt_cmd = yt_dlp_async_command();
+    yt_cmd
+        .args([
+            "--js-runtimes",
+            "node",
+            "-f",
+            format,
+            "--no-playlist",
+            "-o",
+            "-",
+            &format!("https://www.youtube.com/watch?v={safe_id}"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let Ok(mut yt_child) = yt_cmd.spawn() else {
+        let _ = ff_child.kill().await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    let (Some(mut yt_out), Some(mut ff_in), Some(mut ff_out)) = (
+        yt_child.stdout.take(),
+        ff_child.stdin.take(),
+        ff_child.stdout.take(),
+    ) else {
+        let _ = yt_child.kill().await;
+        let _ = ff_child.kill().await;
+        return;
+    };
+
+    let header = "HTTP/1.1 200 OK\r\n\
+         Content-Type: video/mp4\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n";
+    if stream.write_all(header.as_bytes()).await.is_err() {
+        let _ = yt_child.kill().await;
+        let _ = ff_child.kill().await;
+        return;
+    }
+
+    let pump = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut yt_out, &mut ff_in).await;
+    });
+
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match ff_out.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    pump.abort();
+    let _ = yt_child.kill().await;
+    let _ = ff_child.kill().await;
 }
 
 pub async fn start_media_server() -> u16 {

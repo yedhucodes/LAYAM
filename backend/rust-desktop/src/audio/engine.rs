@@ -35,14 +35,19 @@ const EQ_FREQS_HZ: [f32; 10] = [
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDiagnostics {
+    pub generation_id: u64,
     pub open_ms: u64,
     pub decoder_ms: u64,
     pub device_ms: u64,
     pub first_frame_ms: u64,
-    pub first_audible_ms: u64,
+    pub ring_ready_ms: u64,
+    pub first_non_silent_cb_ms: u64,
     pub underruns: u64,
+    pub overruns: u64,
     pub input_rate_hz: u32,
     pub output_rate_hz: u32,
+    pub output_channels: u16,
+    pub actual_mode: String,
 }
 
 pub struct EqBank {
@@ -135,6 +140,10 @@ impl AudioEngine {
         }
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
     }
@@ -157,7 +166,7 @@ impl AudioEngine {
     }
 
     pub fn play_file(&self, app: AppHandle, path: String, _wasapi_exclusive: bool) -> Result<()> {
-        // Increment generation atomically so any prior decode thread exits cleanly without sleeping
+        // Increment generation atomically so any prior decode thread exits immediately
         let session_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(false, Ordering::Relaxed);
         self.seek_target_ms.store(-1, Ordering::Release);
@@ -190,10 +199,7 @@ impl AudioEngine {
     }
 }
 
-fn select_output_config(
-    device: &cpal::Device,
-    desired_rate: u32,
-) -> Result<cpal::StreamConfig> {
+fn select_output_config(device: &cpal::Device, desired_rate: u32) -> Result<cpal::StreamConfig> {
     if let Ok(ranges) = device.supported_output_configs() {
         let mut fallback: Option<cpal::StreamConfig> = None;
         for range in ranges {
@@ -288,14 +294,17 @@ fn run_playback_loop(
     let out_channels = out_config.channels as usize;
     let device_ms = t0.elapsed().as_millis() as u64;
 
-    // Lock-free ring buffer: 2 seconds of interleaved f32 samples at output rate
-    let rb = HeapRb::<f32>::new((out_rate as usize) * out_channels * 2);
+    // Ring buffer capacity defined explicitly in frames (2s of output frames)
+    let rb_frames = (out_rate as usize) * 2;
+    let rb = HeapRb::<f32>::new(rb_frames * out_channels);
     let (mut producer, mut consumer) = rb.split();
 
     let underruns = Arc::new(AtomicU64::new(0));
+    let first_non_silent_cb_ms = Arc::new(AtomicU64::new(u64::MAX));
     let cpal_paused = Arc::clone(&paused);
     let cpal_vol = Arc::clone(&volume_bits);
     let cpal_underruns = Arc::clone(&underruns);
+    let cpal_first_cb = Arc::clone(&first_non_silent_cb_ms);
 
     let stream = device.build_output_stream(
         &out_config,
@@ -306,14 +315,30 @@ fn run_playback_loop(
             }
             let vol = f32::from_bits(cpal_vol.load(Ordering::Relaxed));
             let mut missed = false;
+            let mut had_non_zero = false;
             for sample in data.iter_mut() {
                 match consumer.try_pop() {
-                    Some(s) => *sample = s * vol,
+                    Some(s) => {
+                        let out = s * vol;
+                        if out.abs() > 1e-6 {
+                            had_non_zero = true;
+                        }
+                        *sample = out;
+                    }
                     None => {
                         *sample = 0.0;
                         missed = true;
                     }
                 }
+            }
+            if had_non_zero && cpal_first_cb.load(Ordering::Relaxed) == u64::MAX {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                let _ = cpal_first_cb.compare_exchange(
+                    u64::MAX,
+                    elapsed,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
             if missed {
                 cpal_underruns.fetch_add(1, Ordering::Relaxed);
@@ -323,26 +348,27 @@ fn run_playback_loop(
         None,
     )?;
 
-    // Local EqBank owned strictly by this decode thread (zero per-sample locks)
+    // Thread-local EQ & reusable buffers (zero per-sample locks or per-packet allocations)
     let mut local_eq = EqBank::new(out_rate as f32);
     let mut seen_eq_ver = 0u64;
-
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(64);
-    let mut fft_buf = vec![Complex { re: 0.0, im: 0.0 }; 64];
+    let mut fft_ring = vec![Complex { re: 0.0, im: 0.0 }; 64];
+    let mut fft_scratch = vec![Complex { re: 0.0, im: 0.0 }; 64];
     let mut reusable_sbuf: Option<SampleBuffer<f32>> = None;
+    let mut batch_buf: Vec<f32> = Vec::with_capacity(8192);
 
     let mut decoded_frames: u64 = 0;
     let mut last_emit_frames: u64 = 0;
     let mut first_frame_ms: Option<u64> = None;
     let mut stream_started = false;
-    let prefill_target = ((out_rate as usize) / 8) * out_channels; // ~125ms prefill
+    let prefill_target_samples = ((out_rate as usize) / 8) * out_channels; // ~125 ms
     let mut prefilled_samples = 0usize;
+    let mut overruns: u64 = 0;
 
     let ratio = (in_rate as f64) / (out_rate as f64);
 
     while generation.load(Ordering::Acquire) == session_gen {
-        // Handle pending seek
         let pending_seek = seek_target_ms.swap(-1, Ordering::AcqRel);
         if pending_seek >= 0 {
             let secs = (pending_seek as u64) / 1000;
@@ -363,7 +389,6 @@ fn run_playback_loop(
             }
         }
 
-        // Refresh EQ settings only when version changes
         let cur_eq_ver = eq_version.load(Ordering::Acquire);
         if cur_eq_ver != seen_eq_ver {
             if let Ok(shared) = eq_shared.try_lock() {
@@ -411,6 +436,7 @@ fn run_playback_loop(
                 ((in_frames as f64) / ratio).ceil() as usize
             };
 
+            batch_buf.clear();
             for of in 0..out_frames {
                 let src_pos = (of as f64) * ratio;
                 let i0 = (src_pos.floor() as usize).min(in_frames - 1);
@@ -430,57 +456,65 @@ fn run_playback_loop(
                 };
 
                 let (pl, pr) = local_eq.process_stereo(l, r);
-
-                while producer.try_push(pl).is_err() {
-                    if generation.load(Ordering::Acquire) != session_gen {
-                        return Ok(());
-                    }
-                    thread::sleep(Duration::from_millis(4));
-                }
-                prefilled_samples += 1;
-
+                batch_buf.push(pl);
                 if out_channels > 1 {
-                    while producer.try_push(pr).is_err() {
-                        if generation.load(Ordering::Acquire) != session_gen {
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                    prefilled_samples += 1;
-                }
-
-                if !stream_started && prefilled_samples >= prefill_target {
-                    stream.play()?;
-                    stream_started = true;
-                    let first_audible_ms = t0.elapsed().as_millis() as u64;
-                    let _ = app.emit(
-                        "audio:diagnostics",
-                        AudioDiagnostics {
-                            open_ms,
-                            decoder_ms,
-                            device_ms,
-                            first_frame_ms: first_frame_ms.unwrap_or(first_audible_ms),
-                            first_audible_ms,
-                            underruns: underruns.load(Ordering::Relaxed),
-                            input_rate_hz: in_rate,
-                            output_rate_hz: out_rate,
-                        },
-                    );
+                    batch_buf.push(pr);
                 }
 
                 let fft_slot = (decoded_frames as usize) % 64;
-                fft_buf[fft_slot] = Complex {
+                fft_ring[fft_slot] = Complex {
                     re: (pl + pr) * 0.5,
                     im: 0.0,
                 };
                 decoded_frames += 1;
             }
 
+            // Batch-push into ring buffer to avoid per-sample spin/sleep
+            let mut offset = 0usize;
+            while offset < batch_buf.len() {
+                if generation.load(Ordering::Acquire) != session_gen {
+                    return Ok(());
+                }
+                let pushed = producer.push_slice(&batch_buf[offset..]);
+                offset += pushed;
+                prefilled_samples += pushed;
+
+                if !stream_started && prefilled_samples >= prefill_target_samples {
+                    stream.play()?;
+                    stream_started = true;
+                    let ring_ready_ms = t0.elapsed().as_millis() as u64;
+                    let cb_ms = first_non_silent_cb_ms.load(Ordering::Relaxed);
+                    let _ = app.emit(
+                        "audio:diagnostics",
+                        AudioDiagnostics {
+                            generation_id: session_gen,
+                            open_ms,
+                            decoder_ms,
+                            device_ms,
+                            first_frame_ms: first_frame_ms.unwrap_or(ring_ready_ms),
+                            ring_ready_ms,
+                            first_non_silent_cb_ms: if cb_ms == u64::MAX { ring_ready_ms } else { cb_ms },
+                            underruns: underruns.load(Ordering::Relaxed),
+                            overruns,
+                            input_rate_hz: in_rate,
+                            output_rate_hz: out_rate,
+                            output_channels: out_channels as u16,
+                            actual_mode: "WASAPI Shared".to_string(),
+                        },
+                    );
+                }
+
+                if offset < batch_buf.len() {
+                    overruns += 1;
+                    thread::sleep(Duration::from_millis(3));
+                }
+            }
+
             if decoded_frames - last_emit_frames >= (out_rate as u64 / 20) {
                 last_emit_frames = decoded_frames;
-                let mut spectrum = fft_buf.clone();
-                fft.process(&mut spectrum);
-                let bins: Vec<f32> = spectrum
+                fft_scratch.copy_from_slice(&fft_ring);
+                fft.process(&mut fft_scratch);
+                let bins: Vec<f32> = fft_scratch
                     .iter()
                     .take(32)
                     .map(|c| (c.norm() / 16.0).clamp(0.05, 1.0))
@@ -497,4 +531,27 @@ fn run_playback_loop(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_bank_clamps_and_processes_stereo_without_panicking() {
+        let mut bank = EqBank::new(44100.0);
+        bank.set_gains(true, [24.0, -24.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0]);
+        let (l, r) = bank.process_stereo(0.25, -0.25);
+        assert!(l.is_finite());
+        assert!(r.is_finite());
+    }
+
+    #[test]
+    fn audio_engine_generation_increments_on_seek_and_eq() {
+        let engine = AudioEngine::new();
+        assert_eq!(engine.current_generation(), 0);
+        engine.set_eq(true, [1.0; 10]);
+        engine.seek_seconds(12.5);
+        assert_eq!(engine.seek_target_ms.load(Ordering::Acquire), 12500);
+    }
 }

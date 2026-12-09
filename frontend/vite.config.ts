@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { Innertube } from "youtubei.js";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
@@ -31,31 +32,49 @@ function resolveYtDlpBin(): string {
 }
 
 const AUDIO_CACHE_DIR = path.join(os.tmpdir(), "glarva-audio-cache");
+const CACHE_MAX_BYTES = 500 * 1024 * 1024;
+const CACHE_TARGET_BYTES = 350 * 1024 * 1024;
 
 function ensureCacheDir(): void {
   fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
 }
 
-function clearAudioCache(): void {
+function cleanupStalePartFiles(): void {
   try {
-    if (fs.existsSync(AUDIO_CACHE_DIR)) {
-      fs.rmSync(AUDIO_CACHE_DIR, { recursive: true, force: true });
+    ensureCacheDir();
+    for (const name of fs.readdirSync(AUDIO_CACHE_DIR)) {
+      if (name.endsWith(".part") || name.includes(".tmp.")) {
+        fs.rmSync(path.join(AUDIO_CACHE_DIR, name), { force: true });
+      }
     }
   } catch {
-    // Best-effort cleanup on exit
+    // Best-effort cleanup
   }
 }
 
-let cleanupRegistered = false;
-function registerExitCleanup(): void {
-  if (cleanupRegistered) return;
-  cleanupRegistered = true;
-  ensureCacheDir();
-  for (const sig of ["exit", "SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(sig, () => {
-      clearAudioCache();
-      if (sig !== "exit") process.exit(0);
-    });
+function pruneCacheIfNeeded(): void {
+  try {
+    if (!fs.existsSync(AUDIO_CACHE_DIR)) return;
+    const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+    for (const name of fs.readdirSync(AUDIO_CACHE_DIR)) {
+      if (name.endsWith(".part") || name.includes(".tmp.")) continue;
+      const full = path.join(AUDIO_CACHE_DIR, name);
+      const st = fs.statSync(full);
+      if (st.isFile()) {
+        totalBytes += st.size;
+        files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+    if (files.length <= 24 && totalBytes <= CACHE_MAX_BYTES) return;
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const f of files) {
+      if (totalBytes <= CACHE_TARGET_BYTES && files.length <= 24) break;
+      fs.rmSync(f.path, { force: true });
+      totalBytes -= f.size;
+    }
+  } catch {
+    // Best-effort LRU prune
   }
 }
 
@@ -242,6 +261,263 @@ function resolveFfmpegDir(): string | null {
   return null;
 }
 
+function resolveFfmpegBin(): string {
+  const dir = resolveFfmpegDir();
+  if (dir) {
+    const exe = path.join(dir, "ffmpeg.exe");
+    if (fs.existsSync(exe)) return exe;
+  }
+  return "ffmpeg";
+}
+
+const videoResolveCache = new Map<
+  string,
+  { videoId: string; title: string; durationSec: number; views: number; score: number; expiresAt: number }
+>();
+
+const videoPairCache = new Map<
+  string,
+  {
+    vUrl: string;
+    vLen: number;
+    vMime: string;
+    aUrl: string;
+    aLen: number;
+    aMime: string;
+    ua: string;
+    expiresAt: number;
+  }
+>();
+
+async function getDirectVideoPair(videoId: string, maxHeight: number) {
+  const cacheKey = `${videoId}:${maxHeight}`;
+  const cached = videoPairCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached;
+
+  const yt = await getInnertube();
+  for (const { client, ua } of CLIENT_CHAIN.slice(0, 2)) {
+    try {
+      const info = await yt.getBasicInfo(videoId, { client });
+      const adap = info.streaming_data?.adaptive_formats ?? [];
+      const videos = adap
+        .filter(
+          (f) =>
+            f.mime_type?.includes("video/mp4") &&
+            Boolean(f.url) &&
+            (f.height ?? 0) <= maxHeight
+        )
+        .sort((a, b) => {
+          const hDiff = (b.height ?? 0) - (a.height ?? 0);
+          if (hDiff !== 0) return hDiff;
+          // Prefer H.264 (avc1) for fastest hardware decode & zero-stall muxing
+          const aAvc = a.mime_type?.includes("avc1") ? 1 : 0;
+          const bAvc = b.mime_type?.includes("avc1") ? 1 : 0;
+          if (bAvc !== aAvc) return bAvc - aAvc;
+          return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+        });
+      const audios = adap
+        .filter((f) => f.mime_type?.includes("audio/mp4") && Boolean(f.url))
+        .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
+      const v = videos[0];
+      const a = audios.find((f) => f.itag === 140) ?? audios[0];
+      if (v?.url && a?.url) {
+        const entry = {
+          vUrl: v.url,
+          vLen: Number(v.content_length) || 80_000_000,
+          vMime: (v.mime_type || "video/mp4").split(";")[0],
+          aUrl: a.url,
+          aLen: Number(a.content_length) || 10_000_000,
+          aMime: (a.mime_type || "audio/mp4").split(";")[0],
+          ua,
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+        videoPairCache.set(cacheKey, entry);
+        return entry;
+      }
+    } catch {
+      // Try next client
+    }
+  }
+  return null;
+}
+
+async function streamFastStartVideo(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  safeId: string,
+  streamHeight: number
+): Promise<void> {
+  const ffBin = resolveFfmpegBin();
+  const pair = await getDirectVideoPair(safeId, streamHeight).catch(() => null);
+
+  if (pair) {
+    const relay = http.createServer(async (rReq, rRes) => {
+      const isV = rReq.url === "/v";
+      const targetUrl = isV ? pair.vUrl : pair.aUrl;
+      const total = isV ? pair.vLen : pair.aLen;
+      const mime = isV ? pair.vMime : pair.aMime;
+      const rawRange = rReq.headers.range;
+      let start = 0;
+      let endLimit = total - 1;
+      if (rawRange) {
+        const [s, e] = rawRange.replace(/bytes=/, "").split("-");
+        start = parseInt(s, 10) || 0;
+        if (e) endLimit = Math.min(parseInt(e, 10), total - 1);
+        rRes.writeHead(206, {
+          "Content-Type": mime,
+          "Content-Range": `bytes ${start}-${endLimit}/${total}`,
+          "Content-Length": String(Math.max(0, endLimit - start + 1)),
+          "Accept-Ranges": "bytes",
+        });
+      } else {
+        rRes.writeHead(200, {
+          "Content-Type": mime,
+          "Content-Length": String(total),
+          "Accept-Ranges": "bytes",
+        });
+      }
+      let rClosed = false;
+      rReq.on("close", () => {
+        rClosed = true;
+      });
+      let offset = start;
+      const chunk = 524288;
+      while (!rClosed && offset <= endLimit) {
+        const end = Math.min(offset + chunk - 1, endLimit);
+        const up = await fetch(targetUrl, {
+          headers: { "User-Agent": pair.ua, Range: `bytes=${offset}-${end}` },
+        }).catch(() => null);
+        if (!up || (!up.ok && up.status !== 206)) break;
+        const buf = Buffer.from(await up.arrayBuffer());
+        if (buf.length === 0) break;
+        if (!rRes.write(buf)) {
+          await new Promise<void>((r) => rRes.once("drain", r));
+        }
+        offset += buf.length;
+      }
+      rRes.end();
+    });
+
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const addr = relay.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const ffProc = spawn(ffBin, [
+      "-loglevel",
+      "error",
+      "-i",
+      `http://127.0.0.1:${port}/v`,
+      "-i",
+      `http://127.0.0.1:${port}/a`,
+      "-c",
+      "copy",
+      "-f",
+      "mp4",
+      "-movflags",
+      "frag_keyframe+empty_moov+default_base_moof",
+      "pipe:1",
+    ]);
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        ffProc.kill();
+      } catch {
+        // Ignore
+      }
+      try {
+        relay.close();
+      } catch {
+        // Ignore
+      }
+    };
+    req.on("close", cleanup);
+    ffProc.on("close", cleanup);
+    ffProc.on("error", () => {
+      cleanup();
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.end("Video muxer failed");
+      }
+    });
+
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Cache-Control", "no-store");
+    ffProc.stdout.pipe(res);
+    return;
+  }
+
+  const ytBin = resolveYtDlpBin();
+  const ytProc = spawn(ytBin, [
+    "--js-runtimes",
+    "node",
+    "-f",
+    `best[height<=${Math.min(streamHeight, 720)}][ext=mp4][acodec!=none][vcodec!=none]/18`,
+    "--no-playlist",
+    "-o",
+    "-",
+    `https://www.youtube.com/watch?v=${safeId}`,
+  ]);
+
+  const ffProc = spawn(ffBin, [
+    "-loglevel",
+    "error",
+    "-i",
+    "pipe:0",
+    "-c",
+    "copy",
+    "-f",
+    "mp4",
+    "-movflags",
+    "frag_keyframe+empty_moov+default_base_moof",
+    "pipe:1",
+  ]);
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      ytProc.kill();
+    } catch {
+      // Ignore
+    }
+    try {
+      ffProc.kill();
+    } catch {
+      // Ignore
+    }
+  };
+
+  req.on("close", cleanup);
+  ytProc.stdout.pipe(ffProc.stdin);
+  ffProc.stdin.on("error", () => {
+    // Ignore EPIPE when client closes early
+  });
+
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "video/mp4");
+  res.setHeader("Cache-Control", "no-store");
+  ffProc.stdout.pipe(res);
+
+  ytProc.on("error", () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.end("Video stream failed");
+    }
+  });
+  ffProc.on("error", () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.end("Video muxer failed");
+    }
+  });
+}
+
 async function downloadVideoToCache(
   videoId: string,
   maxHeight: number
@@ -250,6 +526,7 @@ async function downloadVideoToCache(
   const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "");
   const key = `${safeId}_vid_${maxHeight}`;
   const outPath = path.join(AUDIO_CACHE_DIR, `${key}.mp4`);
+  const partPath = path.join(AUDIO_CACHE_DIR, `${key}.tmp.mp4`);
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
     return outPath;
   }
@@ -259,6 +536,7 @@ async function downloadVideoToCache(
 
   const task = (async () => {
     try {
+      fs.rmSync(partPath, { force: true });
       const bin = resolveYtDlpBin();
       const ffDir = resolveFfmpegDir();
       const needsMux = maxHeight > 720 && Boolean(ffDir);
@@ -275,12 +553,18 @@ async function downloadVideoToCache(
         "--no-part",
         ...(needsMux && ffDir ? ["--ffmpeg-location", ffDir, "--merge-output-format", "mp4"] : []),
         "-o",
-        outPath,
+        partPath,
         `https://www.youtube.com/watch?v=${safeId}`,
       ];
       await execFileAsync(bin, args, { timeout: 120000 });
-      return fs.existsSync(outPath) && fs.statSync(outPath).size > 0 ? outPath : null;
+      if (fs.existsSync(partPath) && fs.statSync(partPath).size > 0) {
+        fs.renameSync(partPath, outPath);
+        pruneCacheIfNeeded();
+        return outPath;
+      }
+      return null;
     } catch (err) {
+      fs.rmSync(partPath, { force: true });
       console.error("[glarva-video] yt-dlp download error:", err);
       return null;
     } finally {
@@ -296,9 +580,8 @@ function ytAudioResolverPlugin(): Plugin {
   return {
     name: "glarva-audio-resolver",
     configureServer(server) {
-      clearAudioCache();
-      registerExitCleanup();
-      server.httpServer?.on("close", () => clearAudioCache());
+      cleanupStalePartFiles();
+      pruneCacheIfNeeded();
 
       server.middlewares.use("/api/yt/resolve", async (req, res) => {
         try {
@@ -306,6 +589,7 @@ function ytAudioResolverPlugin(): Plugin {
           const artist = url.searchParams.get("artist") || "";
           const title = url.searchParams.get("title") || "";
           const targetDuration = Number(url.searchParams.get("duration") || "0");
+          const reqQuality = Math.min(Number(url.searchParams.get("quality") || "720") || 720, 1080);
           const primaryArtist = artist.split(",")[0]?.trim() || "";
           const query = `${title} ${primaryArtist}`.trim();
 
@@ -776,8 +1060,26 @@ function ytAudioResolverPlugin(): Plugin {
           const artist = url.searchParams.get("artist") || "";
           const title = url.searchParams.get("title") || "";
           const targetDuration = Number(url.searchParams.get("duration") || "0");
+          const reqQuality = Math.min(Number(url.searchParams.get("quality") || "720") || 720, 1080);
           const primaryArtist = artist.split(",")[0]?.trim() || "";
           const cleanTitle = cleanTrackTitle(title);
+          const resolveCacheKey = `${cleanTitle.toLowerCase()}::${primaryArtist.toLowerCase()}::${Math.round(targetDuration)}`;
+          const cachedResolve = videoResolveCache.get(resolveCacheKey);
+          if (cachedResolve && cachedResolve.expiresAt > Date.now()) {
+            void downloadVideoToCache(cachedResolve.videoId, reqQuality);
+            res.setHeader("Content-Type", "application/json");
+            res.end(
+              JSON.stringify({
+                videoId: cachedResolve.videoId,
+                title: cachedResolve.title,
+                durationSec: cachedResolve.durationSec,
+                views: cachedResolve.views,
+                score: cachedResolve.score,
+                cached: true,
+              })
+            );
+            return;
+          }
           const query = `${cleanTitle} ${primaryArtist} official video song`.trim();
 
           const yt = await getInnertube();
@@ -873,6 +1175,15 @@ function ytAudioResolverPlugin(): Plugin {
               else score += matchedWords * 15 - (titleWords.length - matchedWords) * 25;
             }
 
+            const cleanArtist = primaryArtist.toLowerCase();
+            if (cleanArtist.length >= 3) {
+              if (lc.includes(cleanArtist) || lt.includes(cleanArtist)) {
+                score += 75;
+              } else {
+                score -= 70;
+              }
+            }
+
             if (targetDuration > 0 && c.durationSec > 0) {
               score -= Math.min(60, Math.abs(c.durationSec - targetDuration) * 1.2);
             }
@@ -950,17 +1261,20 @@ function ytAudioResolverPlugin(): Plugin {
 
           res.setHeader("Content-Type", "application/json");
           if (best) {
-            // Pre-warm 720p progressive cache immediately while frontend mounts video player
-            void downloadVideoToCache(best.id, 720);
-            res.end(
-              JSON.stringify({
-                videoId: best.id,
-                title: best.title,
-                durationSec: best.durationSec,
-                views: best.views,
-                score: Math.round(bestScore),
-              })
-            );
+            const payload = {
+              videoId: best.id,
+              title: best.title,
+              durationSec: best.durationSec,
+              views: best.views,
+              score: Math.round(bestScore),
+            };
+            videoResolveCache.set(resolveCacheKey, {
+              ...payload,
+              expiresAt: Date.now() + 30 * 60 * 1000,
+            });
+            // Pre-warm progressive cache at requested quality while frontend mounts video player
+            void downloadVideoToCache(best.id, reqQuality);
+            res.end(JSON.stringify(payload));
           } else {
             res.statusCode = 404;
             res.end(JSON.stringify({ error: "No matching music video found" }));
@@ -986,40 +1300,50 @@ function ytAudioResolverPlugin(): Plugin {
             const maxH = Number(quality) || 720;
             const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "");
             const diskCached = path.join(AUDIO_CACHE_DIR, `${safeId}_vid_${maxH}.mp4`);
+            const fallback720 = path.join(AUDIO_CACHE_DIR, `${safeId}_vid_720.mp4`);
             const rawRange = req.headers.range;
-            if (
-              !fs.existsSync(diskCached) &&
-              (!rawRange || String(rawRange).startsWith("bytes=0-"))
-            ) {
-              // Stream progressive MP4 directly via yt-dlp stdout for faster first-frame playback
-              const bin = resolveYtDlpBin();
-              const proc = spawn(bin, [
-                "--js-runtimes",
-                "node",
-                "-f",
-                `best[height<=${Math.min(maxH, 720)}][ext=mp4][acodec!=none][vcodec!=none]/18`,
-                "--no-playlist",
-                "-o",
-                "-",
-                `https://www.youtube.com/watch?v=${safeId}`,
-              ]);
-              res.statusCode = 200;
-              res.setHeader("Content-Type", "video/mp4");
-              proc.stdout.pipe(res);
-              req.on("close", () => {
-                try {
-                  proc.kill();
-                } catch {
-                  // Ignore
+            const startsAtZero = !rawRange || String(rawRange).startsWith("bytes=0-");
+
+            if (!fs.existsSync(diskCached) || fs.statSync(diskCached).size === 0) {
+              if (
+                maxH > 720 &&
+                fs.existsSync(fallback720) &&
+                fs.statSync(fallback720).size > 0
+              ) {
+                // Serve instant cached 720p while 1080p finishes in background
+                void downloadVideoToCache(videoId, maxH);
+                const stat = fs.statSync(fallback720);
+                const total = stat.size;
+                res.setHeader("Accept-Ranges", "bytes");
+                res.setHeader("Content-Type", "video/mp4");
+                if (rawRange) {
+                  const [startStr, endStr] = rawRange.replace(/bytes=/, "").split("-");
+                  const start = parseInt(startStr, 10) || 0;
+                  const end = endStr ? Math.min(parseInt(endStr, 10), total - 1) : total - 1;
+                  if (start >= total || start > end) {
+                    res.statusCode = 416;
+                    res.setHeader("Content-Range", `bytes */${total}`);
+                    res.end();
+                    return;
+                  }
+                  res.statusCode = 206;
+                  res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+                  res.setHeader("Content-Length", String(end - start + 1));
+                  fs.createReadStream(fallback720, { start, end }).pipe(res);
+                  return;
                 }
-              });
-              proc.on("error", () => {
-                if (!res.headersSent) {
-                  res.statusCode = 500;
-                  res.end("Video stream failed");
-                }
-              });
-              return;
+                res.statusCode = 200;
+                res.setHeader("Content-Length", String(total));
+                fs.createReadStream(fallback720).pipe(res);
+                return;
+              }
+
+              if (startsAtZero) {
+                // Kick off background cache at requested quality + stream fMP4 immediately from byte 0
+                void downloadVideoToCache(videoId, maxH);
+                await streamFastStartVideo(req, res, safeId, maxH);
+                return;
+              }
             }
           } else {
             const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "");

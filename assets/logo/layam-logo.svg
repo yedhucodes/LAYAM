@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="layam-fill" x1="18%" y1="12%" x2="84%" y2="88%">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="45%" stop-color="#bae6fd" />
+      <stop offset="78%" stop-color="#ddd6fe" />
+      <stop offset="100%" stop-color="#67e8f9" />
+    </linearGradient>
+    <linearGradient id="layam-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5eead4" />
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#c084fc" />
+    </linearGradient>
+    <linearGradient id="layam-spec" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95" />
+      <stop offset="60%" stop-color="#ffffff" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- 6-Shard Radial Lotus-Beat Prism (30°, 90°, 150°, 210°, 270°, 330° rhythm) -->
+  <g transform="rotate(28 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+  <g transform="rotate(92 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+  <g transform="rotate(154 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+  <g transform="rotate(206 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+  <g transform="rotate(268 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+  <g transform="rotate(332 60 60)">
+    <path d="M 60 51 L 49 28 L 60 12 L 71 28 Z" fill="url(#layam-fill)" stroke="url(#layam-rim)" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 60 47 L 52 29 L 60 16 L 68 29 Z" fill="url(#layam-spec)" />
+  </g>
+</svg>

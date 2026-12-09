@@ -1,6 +1,15 @@
 import { Track } from "../types/music";
 import { getApiBase } from "./tauriBridge";
 
+export type ResolverLifecycleState =
+  | "unresolved"
+  | "resolving"
+  | "resolved"
+  | "buffering"
+  | "ready"
+  | "playing"
+  | "error";
+
 export interface YtCandidate {
   id: string;
   title: string;
@@ -16,7 +25,15 @@ export interface ResolvedYtRoute {
   score: number;
 }
 
-const routeCache = new Map<string, ResolvedYtRoute>();
+interface CachedRouteEntry {
+  route: ResolvedYtRoute;
+  expiresAtMs: number;
+}
+
+const ROUTE_TTL_MS = 20 * 60 * 1000;
+const routeCache = new Map<string, CachedRouteEntry>();
+const inFlightRoutes = new Map<string, Promise<ResolvedYtRoute | null>>();
+let activePrefetchController: AbortController | null = null;
 
 /**
  * Scores a YouTube candidate against a Spotify track by duration proximity and
@@ -50,57 +67,109 @@ export function scoreYoutubeCandidate(
   return score;
 }
 
+export function cancelPendingPrefetch(): void {
+  if (activePrefetchController) {
+    activePrefetchController.abort();
+    activePrefetchController = null;
+  }
+}
+
+/**
+ * Resolves the next track's route and triggers a bounded 64 KB background prebuffer
+ * so track transitions start immediately without downloading whole playlists.
+ */
 export function prefetchTrackRoute(track: Track | undefined): void {
-  if (!track || track.mediaKind === "video" || routeCache.has(track.id)) return;
-  void resolveSpotifyTrackToYoutube(track);
+  if (!track || track.mediaKind === "video" || track.sourceUri.startsWith("blob:")) {
+    return;
+  }
+  cancelPendingPrefetch();
+  const ctrl = new AbortController();
+  activePrefetchController = ctrl;
+
+  void resolveSpotifyTrackToYoutube(track, ctrl.signal).then((resolved) => {
+    if (!resolved?.streamUrl || ctrl.signal.aborted) return;
+    // Bounded 64 KB prebuffer warm-up at low priority
+    fetch(resolved.streamUrl, {
+      headers: { Range: "bytes=0-65535" },
+      signal: ctrl.signal,
+    }).catch(() => {});
+  });
 }
 
 export async function resolveSpotifyTrackToYoutube(
-  track: Track
+  track: Track,
+  signal?: AbortSignal
 ): Promise<ResolvedYtRoute | null> {
   const cached = routeCache.get(track.id);
-  if (cached) return cached;
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.route;
+  }
+  if (cached) {
+    routeCache.delete(track.id);
+  }
 
-  const apiBase = await getApiBase();
+  const existing = inFlightRoutes.get(track.id);
+  if (existing) {
+    return existing;
+  }
 
-  // If the track already carries a direct YouTube video ID (from live search), use it immediately
-  if (track.sourceUri.startsWith("yt://")) {
-    const vid = track.sourceUri.slice(5);
-    if (vid) {
-      const direct: ResolvedYtRoute = {
-        videoId: vid,
-        streamUrl: `${apiBase}/api/yt/stream?id=${encodeURIComponent(vid)}`,
+  const task = (async (): Promise<ResolvedYtRoute | null> => {
+    const apiBase = await getApiBase();
+
+    // Direct YouTube track URI
+    if (track.sourceUri.startsWith("yt://")) {
+      const vid = track.sourceUri.slice(5);
+      if (vid) {
+        const direct: ResolvedYtRoute = {
+          videoId: vid,
+          streamUrl: `${apiBase}/api/yt/stream?id=${encodeURIComponent(vid)}`,
+          title: track.title,
+          score: 150,
+        };
+        routeCache.set(track.id, { route: direct, expiresAtMs: Date.now() + ROUTE_TTL_MS });
+        return direct;
+      }
+    }
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    if (signal) {
+      signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+
+    try {
+      const params = new URLSearchParams({
+        artist: track.artist,
         title: track.title,
-        score: 150,
-      };
-      routeCache.set(track.id, direct);
-      return direct;
+        duration: String(track.durationSec),
+      });
+      const resp = await fetch(`${apiBase}/api/yt/resolve?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as ResolvedYtRoute;
+      if (data?.streamUrl) {
+        const fullRoute: ResolvedYtRoute = {
+          ...data,
+          streamUrl: data.streamUrl.startsWith("http")
+            ? data.streamUrl
+            : `${apiBase}${data.streamUrl}`,
+        };
+        routeCache.set(track.id, {
+          route: fullRoute,
+          expiresAtMs: Date.now() + ROUTE_TTL_MS,
+        });
+        return fullRoute;
+      }
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+      inFlightRoutes.delete(track.id);
     }
-  }
-
-  // Query Vite / Rust local media server /api/yt/resolve
-  try {
-    const params = new URLSearchParams({
-      artist: track.artist,
-      title: track.title,
-      duration: String(track.durationSec),
-    });
-    const resp = await fetch(`${apiBase}/api/yt/resolve?${params.toString()}`);
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as ResolvedYtRoute;
-    if (data?.streamUrl) {
-      const fullRoute: ResolvedYtRoute = {
-        ...data,
-        streamUrl: data.streamUrl.startsWith("http")
-          ? data.streamUrl
-          : `${apiBase}${data.streamUrl}`,
-      };
-      routeCache.set(track.id, fullRoute);
-      return fullRoute;
-    }
-  } catch {
     return null;
-  }
+  })();
 
-  return null;
+  inFlightRoutes.set(track.id, task);
+  return task;
 }

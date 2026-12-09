@@ -86,6 +86,8 @@ export function AmbientVideoPlayer() {
   const hudTimerRef = useRef<number | null>(null);
   const [localTime, setLocalTime] = useState(0);
   const [localDuration, setLocalDuration] = useState(currentTrack.durationSec);
+  const pendingResumeRef = useRef<number | null>(null);
+  const didApplyResumeRef = useRef(false);
 
   // Resolve actual Music Video (not static Topic audio cover) when switching a song to Video
   useEffect(() => {
@@ -96,17 +98,22 @@ export function AmbientVideoPlayer() {
     let cancelled = false;
     setVideoBuffering(true);
     setMusicVideoId(null);
+    setLocalDuration(currentTrack.durationSec);
     const params = new URLSearchParams({
       artist: currentTrack.artist,
       title: currentTrack.title,
       duration: String(currentTrack.durationSec),
+      quality: String(parseInt(videoQuality, 10) || 720),
     });
     getApiBase()
       .then((base) => fetch(`${base}/api/yt/resolve-video?${params.toString()}`))
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { videoId?: string } | null) => {
+      .then((data: { videoId?: string; durationSec?: number } | null) => {
         if (!cancelled) {
           setMusicVideoId(data?.videoId ?? resolvedVideoId);
+          if (data?.durationSec && data.durationSec > 10) {
+            setLocalDuration(data.durationSec);
+          }
         }
       })
       .catch(() => {
@@ -150,6 +157,24 @@ export function AmbientVideoPlayer() {
       v.currentTime = Math.max(0, target);
     }
   }, [lastSeekAt]);
+
+  // Sync play/pause, volume, and playbackRate with <video>
+  useEffect(() => {
+    pendingResumeRef.current = null;
+    didApplyResumeRef.current = false;
+  }, [streamUrl]);
+
+  // Automatic 6s stall fallback from 1080p -> 720p fast-start
+  useEffect(() => {
+    if (!videoBuffering || qualityHeight <= 720 || !streamUrl || currentTrack.video?.streamUrl) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setVideoQuality("720p");
+      flashHud("Switched to 720p for faster playback");
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [videoBuffering, qualityHeight, streamUrl, currentTrack.video?.streamUrl, setVideoQuality, flashHud]);
 
   // Sync play/pause, volume, and playbackRate with <video>
   useEffect(() => {
@@ -451,23 +476,75 @@ export function AmbientVideoPlayer() {
           onClick={togglePlay}
           onLoadStart={() => setVideoBuffering(true)}
           onWaiting={() => setVideoBuffering(true)}
-          onCanPlay={() => setVideoBuffering(false)}
+          onLoadedData={() => setVideoBuffering(false)}
+          onCanPlay={(e) => {
+            setVideoBuffering(false);
+            const v = e.currentTarget;
+            const pending = pendingResumeRef.current;
+            if (
+              pending !== null &&
+              !didApplyResumeRef.current &&
+              v.seekable.length > 0 &&
+              v.seekable.end(0) >= pending
+            ) {
+              v.currentTime = pending;
+              didApplyResumeRef.current = true;
+              pendingResumeRef.current = null;
+            }
+          }}
+          onProgress={(e) => {
+            const v = e.currentTarget;
+            const pending = pendingResumeRef.current;
+            if (
+              pending !== null &&
+              !didApplyResumeRef.current &&
+              v.seekable.length > 0 &&
+              v.seekable.end(0) >= pending
+            ) {
+              v.currentTime = pending;
+              didApplyResumeRef.current = true;
+              pendingResumeRef.current = null;
+            }
+          }}
+          onCanPlayThrough={() => setVideoBuffering(false)}
           onPlaying={() => setVideoBuffering(false)}
+          onSeeked={() => setVideoBuffering(false)}
+          onError={() => setVideoBuffering(false)}
+          onDurationChange={(e) => {
+            const v = e.currentTarget;
+            if (
+              Number.isFinite(v.duration) &&
+              v.duration >= Math.max(15, currentTrack.durationSec * 0.5)
+            ) {
+              setLocalDuration(v.duration);
+            }
+          }}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
             if (!v.paused && !v.seeking) {
               setLocalTime(v.currentTime);
+              if (v.currentTime > localDuration) {
+                setLocalDuration(v.currentTime);
+              }
               setPositionFromAudio(v.currentTime);
             }
           }}
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
-            if (Number.isFinite(v.duration) && v.duration > 0) {
+            if (
+              Number.isFinite(v.duration) &&
+              v.duration >= Math.max(15, currentTrack.durationSec * 0.5)
+            ) {
               setLocalDuration(v.duration);
             }
             const resumeAt = usePlayerStore.getState().positionSec;
             if (resumeAt > 0 && resumeAt < (v.duration || Infinity)) {
-              v.currentTime = resumeAt;
+              if (v.seekable.length > 0 && v.seekable.end(0) >= resumeAt) {
+                v.currentTime = resumeAt;
+                didApplyResumeRef.current = true;
+              } else {
+                pendingResumeRef.current = resumeAt;
+              }
             }
           }}
           className="w-full h-full object-contain cursor-pointer"

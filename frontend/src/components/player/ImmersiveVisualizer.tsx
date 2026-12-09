@@ -206,6 +206,7 @@ export function ImmersiveVisualizer() {
               <AnimatePresence mode="wait">
                 <motion.img
                   key={currentTrack.id}
+                  layoutId="active-cover-art"
                   src={currentTrack.coverUrl}
                   alt={currentTrack.album}
                   initial={{ opacity: 0, scale: 0.94, filter: "blur(6px)" }}

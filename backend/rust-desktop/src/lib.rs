@@ -143,10 +143,6 @@ pub fn run() {
             get_local_stream_base
         ])
         .build(tauri::generate_context!())
-        .expect("error while building GLARVA.ly desktop")
-        .run(move |_, event| {
-            if let tauri::RunEvent::Exit = event {
-                let _ = std::fs::remove_dir_all(&cache_dir);
-            }
-        });
+        .expect("error while building LAYAM desktop")
+        .run(move |_, _event| {});
 }

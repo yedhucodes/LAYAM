@@ -17,7 +17,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { CSSProperties } from "react";
 import { usePlayerStore } from "../../store/playerStore";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
@@ -147,9 +147,11 @@ export function FloatingLiquidDock({
             className="relative group shrink-0 rounded-xl overflow-hidden border border-white/15 shadow-lg cursor-pointer"
             title="Toggle Immersive Canvas"
           >
-            <img
+            <motion.img
+              layoutId="active-cover-art"
               src={currentTrack.coverUrl}
               alt={currentTrack.album}
+              transition={{ type: "spring", stiffness: 340, damping: 28 }}
               className="h-12 w-12 object-cover transition-transform duration-500 group-hover:scale-110"
             />
           </button>
@@ -220,13 +222,33 @@ export function FloatingLiquidDock({
               onClick={togglePlay}
               disabled={!hasTrack}
               aria-label={isPlaying && hasTrack ? "Pause" : "Play"}
-              className="!p-2.5"
+              className="!p-3"
             >
-              {isPlaying && hasTrack ? (
-                <Pause className="h-4 w-4 fill-current" />
-              ) : (
-                <Play className="h-4 w-4 fill-current translate-x-0.5" />
-              )}
+              <AnimatePresence mode="wait" initial={false}>
+                {isPlaying && hasTrack ? (
+                  <motion.span
+                    key="pause"
+                    initial={{ scale: 0.65, rotate: -30, opacity: 0 }}
+                    animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                    exit={{ scale: 0.65, rotate: 30, opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    className="inline-flex"
+                  >
+                    <Pause className="h-4 w-4 fill-current" />
+                  </motion.span>
+                ) : (
+                  <motion.span
+                    key="play"
+                    initial={{ scale: 0.65, rotate: 30, opacity: 0 }}
+                    animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                    exit={{ scale: 0.65, rotate: -30, opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    className="inline-flex"
+                  >
+                    <Play className="h-4 w-4 fill-current translate-x-0.5" />
+                  </motion.span>
+                )}
+              </AnimatePresence>
             </LiquidGlassButton>
             <LiquidGlassButton
               variant="ghost"

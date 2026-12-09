@@ -28,7 +28,9 @@ import { ChangeEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } fro
 import { FluidShaderCanvas } from "./components/glass/FluidShaderCanvas";
 import { LiquidGlassButton } from "./components/glass/LiquidGlassButton";
 import { LiquidLogo3D } from "./components/glass/LiquidLogo3D";
+import { RollingNumber } from "./components/glass/RollingNumber";
 import { SplashIntro } from "./components/glass/SplashIntro";
+import { TrackSkeleton } from "./components/glass/TrackSkeleton";
 import { extractPaletteFromImageUrl } from "./components/glass/thumbnailPalette";
 import { MobileBottomNav } from "./components/navigation/MobileBottomNav";
 import { FloatingLiquidDock } from "./components/player/FloatingLiquidDock";
@@ -64,7 +66,9 @@ import {
   readLiveFftBins,
   resumeAudioDsp,
 } from "./services/webAudioDsp";
+import { useShallow } from "zustand/react/shallow";
 import {
+  cancelPendingPrefetch,
   prefetchTrackRoute,
   resolveSpotifyTrackToYoutube,
 } from "./services/ytRouteResolver";
@@ -113,14 +117,18 @@ const SettingsView = lazy(() =>
 );
 
 export default function App() {
+  const bassEnergy = usePlayerStore(
+    (s) => ((s.fftBins[0] ?? 0.2) + (s.fftBins[1] ?? 0.2) + (s.fftBins[2] ?? 0.2)) / 3
+  );
   const {
     activeView,
+    viewHistory,
+    viewHistoryIndex,
     tracks,
     playlists,
     queue,
     currentTrack,
     isPlaying,
-    fftBins,
     searchQuery,
     authUser,
     spotifyConnected,
@@ -144,8 +152,6 @@ export default function App() {
     lastSeekAt,
     eqEnabled,
     eqBands,
-    viewHistory,
-    viewHistoryIndex,
     selectedGenres,
     artistWeights,
     autoplayEnabled,
@@ -189,7 +195,84 @@ export default function App() {
     startSongRadio,
     appendAutoplayTracks,
     tickSimulation,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      activeView: s.activeView,
+      viewHistory: s.viewHistory,
+      viewHistoryIndex: s.viewHistoryIndex,
+      tracks: s.tracks,
+      playlists: s.playlists,
+      queue: s.queue,
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      searchQuery: s.searchQuery,
+      authUser: s.authUser,
+      spotifyConnected: s.spotifyConnected,
+      spotifyUser: s.spotifyUser,
+      spotifyDevices: s.spotifyDevices,
+      wasapiExclusive: s.wasapiExclusive,
+      rightPanelOpen: s.rightPanelOpen,
+      rightPanelTab: s.rightPanelTab,
+      libraryFilter: s.libraryFilter,
+      feedFilter: s.feedFilter,
+      selectedPlaylistId: s.selectedPlaylistId,
+      mediaMode: s.mediaMode,
+      videoTheaterMode: s.videoTheaterMode,
+      ambientSettings: s.ambientSettings,
+      ambientEdgeColors: s.ambientEdgeColors,
+      extractedPalette: s.extractedPalette,
+      spotifyClientId: s.spotifyClientId,
+      resolvedStreamUrl: s.resolvedStreamUrl,
+      volume: s.volume,
+      muted: s.muted,
+      lastSeekAt: s.lastSeekAt,
+      eqEnabled: s.eqEnabled,
+      eqBands: s.eqBands,
+      selectedGenres: s.selectedGenres,
+      artistWeights: s.artistWeights,
+      autoplayEnabled: s.autoplayEnabled,
+      recommendedTracks: s.recommendedTracks,
+      discordRpcEnabled: s.discordRpcEnabled,
+      discordClientId: s.discordClientId,
+      streamDurationSec: s.streamDurationSec,
+      setActiveView: s.setActiveView,
+      goBackView: s.goBackView,
+      goForwardView: s.goForwardView,
+      setSearchQuery: s.setSearchQuery,
+      setRightPanelOpen: s.setRightPanelOpen,
+      setRightPanelTab: s.setRightPanelTab,
+      setLibraryFilter: s.setLibraryFilter,
+      setFeedFilter: s.setFeedFilter,
+      setSelectedPlaylistId: s.setSelectedPlaylistId,
+      setExtractedPalette: s.setExtractedPalette,
+      setLyrics: s.setLyrics,
+      setPositionFromAudio: s.setPositionFromAudio,
+      setStreamDurationSec: s.setStreamDurationSec,
+      setFftBins: s.setFftBins,
+      setRoutingState: s.setRoutingState,
+      mergeSpotifyLibrary: s.mergeSpotifyLibrary,
+      createPlaylist: s.createPlaylist,
+      deletePlaylist: s.deletePlaylist,
+      addTrackToPlaylist: s.addTrackToPlaylist,
+      playTrack: s.playTrack,
+      togglePlay: s.togglePlay,
+      nextTrack: s.nextTrack,
+      seek: s.seek,
+      setVolume: s.setVolume,
+      toggleMute: s.toggleMute,
+      addTracks: s.addTracks,
+      hydrateHomeFeed: s.hydrateHomeFeed,
+      toggleGenre: s.toggleGenre,
+      setAutoplayEnabled: s.setAutoplayEnabled,
+      setDiscordRpcEnabled: s.setDiscordRpcEnabled,
+      setDiscordClientId: s.setDiscordClientId,
+      addListeningSeconds: s.addListeningSeconds,
+      setRecommendationCandidates: s.setRecommendationCandidates,
+      startSongRadio: s.startSongRadio,
+      appendAutoplayTracks: s.appendAutoplayTracks,
+      tickSimulation: s.tickSimulation,
+    }))
+  );
 
   const [eqOpen, setEqOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
@@ -406,6 +489,55 @@ export default function App() {
     };
   }, [isPlaying, mediaMode, resolvedStreamUrl, currentTrack, setRoutingState]);
 
+  // Background pre-resolve music video 1.5s after audio starts so switching to Video is instant
+  const preResolvedVideoTracksRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (
+      !isPlaying ||
+      mediaMode !== "audio" ||
+      !resolvedStreamUrl ||
+      currentTrack.id === "empty-idle" ||
+      currentTrack.video?.streamUrl ||
+      preResolvedVideoTracksRef.current.has(currentTrack.id)
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      preResolvedVideoTracksRef.current.add(currentTrack.id);
+      const qHeight = parseInt(usePlayerStore.getState().videoQuality, 10) || 720;
+      const params = new URLSearchParams({
+        artist: currentTrack.artist,
+        title: currentTrack.title,
+        duration: String(currentTrack.durationSec),
+        quality: String(qHeight),
+      });
+      void getApiBase()
+        .then((base) =>
+          fetch(`${base}/api/yt/resolve-video?${params.toString()}`, {
+            signal: controller.signal,
+            priority: "low",
+          } as RequestInit)
+        )
+        .catch(() => {
+          // Non-fatal background pre-resolve
+        });
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    isPlaying,
+    mediaMode,
+    resolvedStreamUrl,
+    currentTrack.id,
+    currentTrack.artist,
+    currentTrack.title,
+    currentTrack.durationSec,
+    currentTrack.video?.streamUrl,
+  ]);
+
   // Sync Web Audio 10-band EQ & Native Rust EQ
   useEffect(() => {
     const gains = eqBands.map((b) => b.gainDb);
@@ -612,11 +744,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeView, togglePlay, seek, setVolume, toggleMute]);
 
-  const bassEnergy = useMemo(
-    () => (fftBins.slice(0, 5).reduce((a, b) => a + b, 0) / 5) || 0.25,
-    [fftBins]
-  );
-
   const likedCount = useMemo(
     () => tracks.filter((t) => t.liked).length,
     [tracks]
@@ -661,6 +788,7 @@ export default function App() {
   }, [tracks, playlists, selectedPlaylistId, feedFilter, activeView, searchQuery]);
 
   const handleSelectTrack = async (track: Track) => {
+    cancelPendingPrefetch();
     playTrack(track);
     if (track.mediaKind === "video") return;
     if (isTauriRuntime() && track.source === "local") {
@@ -1417,9 +1545,9 @@ export default function App() {
                       <motion.button
                         key={pill.id}
                         type="button"
-                        whileHover={{ scale: 1.05 }}
-                        whileTap={{ scale: 0.93 }}
-                        transition={{ type: "spring", stiffness: 450, damping: 22 }}
+                        whileHover={{ scale: 1.04 }}
+                        whileTap={{ scaleX: 1.05, scaleY: 0.92 }}
+                        transition={{ type: "spring", stiffness: 400, damping: 24 }}
                         onClick={() => {
                           if (pill.id === "videos") {
                             setActiveView("videos");
@@ -1433,7 +1561,13 @@ export default function App() {
                             : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
                         }`}
                       >
-                        {pill.label}
+                        {pill.id === "liked" ? (
+                          <>
+                            Liked (<RollingNumber value={likedCount} />)
+                          </>
+                        ) : (
+                          pill.label
+                        )}
                       </motion.button>
                     ))}
                   </div>
@@ -1479,53 +1613,68 @@ export default function App() {
                       })}
                     </div>
 
-                    {recommendedTracks.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
-                        {recommendedTracks.slice(0, 6).map(({ track, reason }, idx) => (
-                          <motion.div
-                            key={track.id}
-                            initial={{ opacity: 0, y: 8 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.24, delay: idx * 0.03 }}
-                            className="group flex items-center justify-between gap-2.5 p-2.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] transition"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                addTracks([track]);
-                                void handleSelectTrack(track);
-                              }}
-                              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                    {loadingDiscover && recommendedTracks.length === 0 ? (
+                      <TrackSkeleton count={3} label="Tuning your genre affinity mix…" />
+                    ) : (
+                      recommendedTracks.length > 0 && (
+                        <div className="flex overflow-x-auto snap-x snap-mandatory gap-2.5 pb-1 sm:grid sm:grid-cols-2 xl:grid-cols-3 sm:overflow-visible sm:pb-0">
+                          {recommendedTracks.slice(0, 6).map(({ track, reason }, idx) => (
+                            <motion.div
+                              key={track.id}
+                              initial={{ opacity: 0, y: 8 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.24, delay: idx * 0.03 }}
+                              className={`snap-center shrink-0 w-[82%] sm:w-auto group flex items-center justify-between gap-2.5 p-2.5 rounded-2xl transition ${
+                                idx === 0
+                                  ? "bg-emerald-400/[0.08] hover:bg-emerald-400/[0.13] border border-emerald-400/35"
+                                  : "bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08]"
+                              }`}
                             >
-                              <img
-                                src={track.coverUrl}
-                                alt={track.album}
-                                className="h-12 w-12 rounded-xl object-cover shrink-0 border border-white/10"
-                              />
-                              <div className="min-w-0">
-                                <p className="text-xs font-semibold text-white truncate">
-                                  {track.title}
-                                </p>
-                                <p className="text-[11px] text-zinc-400 truncate">
-                                  {track.artist}
-                                </p>
-                                <p className="text-[10px] font-medium text-emerald-300/90 truncate mt-0.5">
-                                  {reason}
-                                </p>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              title="Start Song Radio"
-                              aria-label={`Start Song Radio for ${track.title}`}
-                              onClick={() => void handleStartSongRadio(track)}
-                              className="opacity-70 group-hover:opacity-100 p-1.5 rounded-full text-zinc-300 hover:text-emerald-300 hover:bg-white/10 transition cursor-pointer shrink-0"
-                            >
-                              <Radio className="h-3.5 w-3.5" />
-                            </button>
-                          </motion.div>
-                        ))}
-                      </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  addTracks([track]);
+                                  void handleSelectTrack(track);
+                                }}
+                                className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                <img
+                                  src={track.coverUrl}
+                                  alt={track.album}
+                                  className="h-12 w-12 rounded-xl object-cover shrink-0 border border-white/10"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <p className="text-xs font-semibold text-white truncate">
+                                      {track.title}
+                                    </p>
+                                    {idx === 0 && (
+                                      <span className="shrink-0 rounded-full bg-emerald-400/20 px-1.5 py-px text-[9px] font-bold uppercase tracking-wider text-emerald-200">
+                                        Top
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-zinc-400 truncate">
+                                    {track.artist}
+                                  </p>
+                                  <p className="text-[10px] font-medium text-emerald-300/90 truncate mt-0.5">
+                                    {reason}
+                                  </p>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                title="Start Song Radio"
+                                aria-label={`Start Song Radio for ${track.title}`}
+                                onClick={() => void handleStartSongRadio(track)}
+                                className="opacity-70 group-hover:opacity-100 p-1.5 rounded-full text-zinc-300 hover:text-emerald-300 hover:bg-white/10 transition cursor-pointer shrink-0"
+                              >
+                                <Radio className="h-3.5 w-3.5" />
+                              </button>
+                            </motion.div>
+                          ))}
+                        </div>
+                      )
                     )}
                   </section>
 
@@ -1578,8 +1727,11 @@ export default function App() {
                       </h3>
                       <div className="rounded-2xl bg-white/[0.03] border border-white/10 divide-y divide-white/[0.06] overflow-hidden">
                         {searchingOnline && searchResults.length === 0 ? (
-                          <div className="px-4 py-5 text-xs text-zinc-400 animate-pulse">
-                            Searching YouTube Music for “{searchQuery.trim()}”…
+                          <div className="p-2">
+                            <TrackSkeleton
+                              count={4}
+                              label={`Scanning YouTube Music for "${searchQuery.trim()}"…`}
+                            />
                           </div>
                         ) : (
                           searchResults.map((track, idx) => {
@@ -1990,6 +2142,29 @@ export default function App() {
       {/* Audio Playback Bridge */}
       <audio
         ref={audioRef}
+        onLoadStart={() => {
+          if (resolvedStreamUrl) setRoutingState("resolving", resolvedStreamUrl);
+        }}
+        onCanPlay={() => {
+          if (resolvedStreamUrl) setRoutingState("routed", resolvedStreamUrl);
+        }}
+        onPlaying={() => {
+          if (resolvedStreamUrl) setRoutingState("routed", resolvedStreamUrl);
+        }}
+        onWaiting={() => {
+          if (resolvedStreamUrl) setRoutingState("resolving", resolvedStreamUrl);
+        }}
+        onStalled={() => {
+          setUiNotice("Audio stream buffering slowly…");
+          window.setTimeout(() => setUiNotice(null), 2500);
+        }}
+        onError={() => {
+          if (resolvedStreamUrl) {
+            setRoutingState("fallback", null, null);
+            setUiNotice("Audio stream failed to load — try skipping or re-selecting.");
+            window.setTimeout(() => setUiNotice(null), 3000);
+          }
+        }}
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration;
           if (Number.isFinite(d) && d > 0) {
