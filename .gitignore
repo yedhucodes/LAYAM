@@ -9,3 +9,12 @@ release/
 *.log
 .DS_Store
 Thumbs.db
+.env
+.env.*
+!.env.example
+functions/node_modules/
+functions/lib/
+.firebase/
+firebase-debug.log*
+*.tsbuildinfo
+.audit/

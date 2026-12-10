@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { createPlayerStorage } from "./playerStorage";
 import {
   PlayHistoryEntry,
   rankRecommendations,
@@ -10,13 +11,28 @@ import {
   AmbientSettings,
   AudioDevice,
   EqBand,
+  LibraryUndoSnapshot,
   LyricsLine,
   MediaKind,
   Playlist,
+  SleepTimerMode,
+  SortByOption,
   SpotifyConnectDevice,
   Track,
   VideoQualityOption,
 } from "../types/music";
+
+let playlistSeq = 0;
+
+const SLEEP_TIMER_MINUTES: Record<
+  Exclude<SleepTimerMode, "off" | "end_of_track">,
+  number
+> = {
+  "15m": 15,
+  "30m": 30,
+  "45m": 45,
+  "60m": 60,
+};
 
 export interface AuthUser {
   id: string;
@@ -75,6 +91,8 @@ interface PlayerStore {
   currentTrack: Track;
   isPlaying: boolean;
   positionSec: number;
+  audioPositionSec: number | null;
+  videoPositionSec: number | null;
   volume: number;
   muted: boolean;
   shuffle: boolean;
@@ -85,6 +103,7 @@ interface PlayerStore {
   devices: AudioDevice[];
   authUser: AuthUser | null;
   authToken: string | null;
+  cloudSyncStatus: string;
   spotifyConnected: boolean;
   spotifyUser: string | null;
   spotifyClientId: string;
@@ -93,6 +112,8 @@ interface PlayerStore {
   resolvedStreamUrl: string | null;
   resolvedVideoId: string | null;
   streamDurationSec: number | null;
+  audioDurationSec: number | null;
+  videoDurationSec: number | null;
   videoQuality: VideoQualityOption;
   spotifyDevices: SpotifyConnectDevice[];
   eqEnabled: boolean;
@@ -103,8 +124,11 @@ interface PlayerStore {
   lastSeekAt: number;
   searchQuery: string;
   rightPanelOpen: boolean;
-  rightPanelTab: "connect" | "queue";
+  rightPanelTab: "now" | "connect" | "queue";
   libraryFilter: "all" | "playlists" | "albums" | "artists";
+  librarySortBy: SortByOption;
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerEndsAt: number | null;
   feedFilter: "all" | "music" | "spotify" | "youtube" | "lossless" | "videos" | "liked";
   selectedPlaylistId: string | null;
   mediaMode: MediaKind;
@@ -131,8 +155,11 @@ interface PlayerStore {
   goForwardView: () => void;
   setSearchQuery: (q: string) => void;
   setRightPanelOpen: (open: boolean) => void;
-  setRightPanelTab: (tab: "connect" | "queue") => void;
+  setRightPanelTab: (tab: "now" | "connect" | "queue") => void;
   setLibraryFilter: (f: "all" | "playlists" | "albums" | "artists") => void;
+  setLibrarySortBy: (sortBy: SortByOption) => void;
+  setSleepTimer: (mode: SleepTimerMode) => void;
+  clearSleepTimer: () => void;
   setFeedFilter: (
     f: "all" | "music" | "spotify" | "youtube" | "lossless" | "videos" | "liked"
   ) => void;
@@ -145,20 +172,27 @@ interface PlayerStore {
   setAmbientEdgeColors: (edges: [string, string, string, string]) => void;
   setExtractedPalette: (palette: [string, string, string]) => void;
   setLyrics: (lyrics: LyricsLine[]) => void;
-  setPositionFromAudio: (sec: number) => void;
+  setPositionFromAudio: (sec: number, mode?: MediaKind) => void;
   setFftBins: (bins: number[]) => void;
 
   setAuthSession: (user: AuthUser | null, token: string | null) => void;
   logout: () => void;
 
   createPlaylist: (name: string) => void;
+  renamePlaylist: (playlistId: string, name: string) => void;
   deletePlaylist: (playlistId: string) => void;
   addTrackToPlaylist: (playlistId: string, track: Track) => void;
   removeTrackFromPlaylist: (playlistId: string, trackId: string) => void;
+  enqueueTrack: (track: Track) => void;
+  removeFromQueue: (trackId: string) => void;
+  moveQueueItem: (fromIndex: number, toIndex: number) => void;
+  clearQueue: () => void;
+  saveQueueAsPlaylist: (name?: string) => string | null;
+  restoreLibrarySnapshot: (snapshot: LibraryUndoSnapshot) => void;
 
   playTrack: (track: Track) => void;
   togglePlay: () => void;
-  nextTrack: () => void;
+  nextTrack: (opts?: { autoAdvance?: boolean }) => void;
   prevTrack: () => void;
   seek: (sec: number) => void;
   setVolume: (vol: number) => void;
@@ -168,6 +202,7 @@ interface PlayerStore {
   toggleLike: (trackId: string) => void;
   setWasapiExclusive: (enabled: boolean) => void;
   setActiveDevice: (deviceId: string) => void;
+  setDevices: (devices: AudioDevice[]) => void;
   setEqEnabled: (enabled: boolean) => void;
   setEqBandGain: (index: number, gainDb: number) => void;
   applyEqPreset: (name: string) => void;
@@ -181,7 +216,7 @@ interface PlayerStore {
     streamUrl?: string | null,
     videoId?: string | null
   ) => void;
-  setStreamDurationSec: (sec: number | null) => void;
+  setStreamDurationSec: (sec: number | null, mode?: MediaKind) => void;
   setVideoQuality: (q: VideoQualityOption) => void;
   switchToVideoMode: () => void;
   switchToAudioMode: () => void;
@@ -217,6 +252,8 @@ export const usePlayerStore = create<PlayerStore>()(
       currentTrack: EMPTY_PLACEHOLDER_TRACK,
       isPlaying: false,
       positionSec: 0,
+      audioPositionSec: null,
+      videoPositionSec: null,
       volume: 0.8,
       muted: false,
       shuffle: false,
@@ -235,6 +272,7 @@ export const usePlayerStore = create<PlayerStore>()(
       ],
       authUser: null,
       authToken: null,
+      cloudSyncStatus: "Local only",
       spotifyConnected: false,
       spotifyUser: null,
       spotifyClientId: "",
@@ -243,6 +281,8 @@ export const usePlayerStore = create<PlayerStore>()(
       resolvedStreamUrl: null,
       resolvedVideoId: null,
       streamDurationSec: null,
+      audioDurationSec: null,
+      videoDurationSec: null,
       videoQuality: "720p",
       spotifyDevices: [
         {
@@ -261,8 +301,11 @@ export const usePlayerStore = create<PlayerStore>()(
       lastSeekAt: 0,
       searchQuery: "",
       rightPanelOpen: true,
-      rightPanelTab: "connect",
+      rightPanelTab: "now",
       libraryFilter: "all",
+      librarySortBy: "default",
+      sleepTimerMode: "off",
+      sleepTimerEndsAt: null,
       feedFilter: "all",
       selectedPlaylistId: null,
       mediaMode: "audio",
@@ -321,6 +364,19 @@ export const usePlayerStore = create<PlayerStore>()(
       setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
       setRightPanelTab: (tab) => set({ rightPanelTab: tab, rightPanelOpen: true }),
       setLibraryFilter: (f) => set({ libraryFilter: f }),
+      setLibrarySortBy: (librarySortBy) => set({ librarySortBy }),
+      setSleepTimer: (mode) => {
+        if (mode === "off" || mode === "end_of_track") {
+          set({ sleepTimerMode: mode, sleepTimerEndsAt: null });
+          return;
+        }
+        const mins = SLEEP_TIMER_MINUTES[mode];
+        set({
+          sleepTimerMode: mode,
+          sleepTimerEndsAt: Date.now() + mins * 60_000,
+        });
+      },
+      clearSleepTimer: () => set({ sleepTimerMode: "off", sleepTimerEndsAt: null }),
       setFeedFilter: (f) => set({ feedFilter: f, selectedPlaylistId: null }),
       setSelectedPlaylistId: (id) => set({ selectedPlaylistId: id }),
       setMediaMode: (mode) => set({ mediaMode: mode }),
@@ -332,11 +388,22 @@ export const usePlayerStore = create<PlayerStore>()(
       setAmbientEdgeColors: (edges) => set({ ambientEdgeColors: edges }),
       setExtractedPalette: (palette) => set({ extractedPalette: palette }),
       setLyrics: (lyrics) => set({ lyrics }),
-      setPositionFromAudio: (sec) => set({ positionSec: sec }),
+      setPositionFromAudio: (sec, mode = "audio") => set((s) => {
+        if (s.mediaMode !== mode || !Number.isFinite(sec)) return s;
+        const positionSec = Math.max(0, sec);
+        return mode === "video"
+          ? { positionSec, videoPositionSec: positionSec }
+          : { positionSec, audioPositionSec: positionSec };
+      }),
       setFftBins: (fftBins) => set({ fftBins }),
 
       setAuthSession: (authUser, authToken) => set({ authUser, authToken }),
-      logout: () => set({ authUser: null, authToken: null }),
+      logout: () => {
+        set({ authUser: null, authToken: null, cloudSyncStatus: "Local only" });
+        void import("../services/cloud/firebaseAuth").then((m) => m.logoutFirebase()).catch(() => {
+          set({ cloudSyncStatus: "Sign out failed. Please retry." });
+        });
+      },
 
       createPlaylist: (name) => {
         const clean = name.trim();
@@ -357,6 +424,16 @@ export const usePlayerStore = create<PlayerStore>()(
             },
             ...s.playlists,
           ],
+        }));
+      },
+
+      renamePlaylist: (playlistId, name) => {
+        const clean = name.trim();
+        if (!clean) return;
+        set((s) => ({
+          playlists: s.playlists.map((p) =>
+            p.id === playlistId ? { ...p, name: clean } : p
+          ),
         }));
       },
 
@@ -388,6 +465,80 @@ export const usePlayerStore = create<PlayerStore>()(
               : p
           ),
         })),
+
+      enqueueTrack: (track) =>
+        set((s) => {
+          if (track.id === "empty-idle") return s;
+          if (s.queue.some((t) => t.id === track.id)) return s;
+          const hasTrack = s.tracks.some((t) => t.id === track.id);
+          return {
+            tracks: hasTrack ? s.tracks : [track, ...s.tracks],
+            queue: [...s.queue, track],
+          };
+        }),
+
+      removeFromQueue: (trackId) =>
+        set((s) => ({
+          queue: s.queue.filter((t) => t.id !== trackId),
+        })),
+
+      moveQueueItem: (fromIndex, toIndex) =>
+        set((s) => {
+          if (
+            fromIndex === toIndex ||
+            fromIndex < 0 ||
+            toIndex < 0 ||
+            fromIndex >= s.queue.length ||
+            toIndex >= s.queue.length
+          ) {
+            return s;
+          }
+          const nextQueue = [...s.queue];
+          const [moved] = nextQueue.splice(fromIndex, 1);
+          if (!moved) return s;
+          nextQueue.splice(toIndex, 0, moved);
+          return { queue: nextQueue };
+        }),
+
+      clearQueue: () => set({ queue: [] }),
+
+      saveQueueAsPlaylist: (name) => {
+        const s = get();
+        if (s.queue.length === 0) return null;
+        const clean = (name ?? "").trim() || `Queue Mix (${s.playlists.length + 1})`;
+        const id = `pl-queue-${Date.now()}-${++playlistSeq}`;
+        const firstCover = s.queue.find(
+          (t) => t.coverUrl && t.coverUrl !== "/layam-logo.svg"
+        )?.coverUrl;
+        const coverUrl =
+          firstCover ??
+          "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=400&q=80";
+        const existingIds = new Set(s.tracks.map((t) => t.id));
+        const missingTracks = s.queue.filter((t) => !existingIds.has(t.id));
+        set({
+          tracks: missingTracks.length > 0 ? [...missingTracks, ...s.tracks] : s.tracks,
+          playlists: [
+            {
+              id,
+              name: clean,
+              description: `Saved from queue (${s.queue.length} tracks)`,
+              coverUrl,
+              source: "mixed",
+              trackIds: s.queue.map((t) => t.id),
+            },
+            ...s.playlists,
+          ],
+        });
+        return id;
+      },
+
+      restoreLibrarySnapshot: (snapshot) =>
+        set({
+          tracks: snapshot.tracks,
+          playlists: snapshot.playlists,
+          queue: snapshot.queue,
+          selectedPlaylistId: snapshot.selectedPlaylistId,
+        }),
 
       playTrack: (track) =>
         set((s) => {
@@ -427,9 +578,13 @@ export const usePlayerStore = create<PlayerStore>()(
             currentTrack: track,
             isPlaying: true,
             positionSec: 0,
+            audioPositionSec: null,
+            videoPositionSec: null,
             resolvedStreamUrl: null,
             resolvedVideoId: null,
             streamDurationSec: null,
+            audioDurationSec: null,
+            videoDurationSec: null,
             routingStatus: "idle",
             queueMode: "recommended",
             mediaMode: track.mediaKind === "video" ? "video" : "audio",
@@ -448,7 +603,7 @@ export const usePlayerStore = create<PlayerStore>()(
           return { isPlaying: !s.isPlaying };
         }),
 
-      nextTrack: () => {
+      nextTrack: (opts) => {
         const s = get();
         const {
           queue,
@@ -460,9 +615,15 @@ export const usePlayerStore = create<PlayerStore>()(
           recommendationCandidates,
           queueMode,
         } = s;
-        if (queue.length === 0 && recommendedTracks.length === 0) return;
-        if (repeatMode === "one") {
-          set({ positionSec: 0, isPlaying: true, lastSeekAt: Date.now() });
+        if (queue.length === 0 && recommendedTracks.length === 0 && s.tracks.length === 0) return;
+        if (opts?.autoAdvance && repeatMode === "one") {
+          set((state) => ({
+            positionSec: 0,
+            audioPositionSec: state.mediaMode === "audio" ? 0 : state.audioPositionSec,
+            videoPositionSec: state.mediaMode === "video" ? 0 : state.videoPositionSec,
+            isPlaying: true,
+            lastSeekAt: Math.max(Date.now(), state.lastSeekAt + 1),
+          }));
           return;
         }
 
@@ -514,10 +675,29 @@ export const usePlayerStore = create<PlayerStore>()(
         }
 
         if (!chosenTrack && queue.length > 0) {
-          const nextIdx = shuffle
-            ? Math.floor(Math.random() * queue.length)
-            : (idx + 1) % queue.length;
-          chosenTrack = queue[nextIdx];
+          if (shuffle && queue.length > 1) {
+            const pool = queue
+              .map((_, i) => i)
+              .filter((i) => i !== idx);
+            chosenTrack = queue[pool[Math.floor(Math.random() * pool.length)]];
+          } else {
+            const nextIdx = (idx + 1) % queue.length;
+            chosenTrack = queue[nextIdx];
+          }
+        }
+
+        // Prevent manual skip from restarting the exact same song if other tracks exist
+        if (!chosenTrack || chosenTrack.id === currentTrack.id) {
+          const fallbackRec = recommendedTracks.find(
+            (r) => r.track.id !== currentTrack.id && r.track.id !== "empty-idle"
+          )?.track;
+          const fallbackLib = s.tracks.find(
+            (t) => t.id !== currentTrack.id && t.id !== "empty-idle"
+          );
+          const fallbackCand = recommendationCandidates.find(
+            (t) => t.id !== currentTrack.id && t.id !== "empty-idle"
+          );
+          chosenTrack = fallbackRec ?? fallbackLib ?? fallbackCand ?? chosenTrack;
         }
         if (!chosenTrack) return;
 
@@ -541,10 +721,14 @@ export const usePlayerStore = create<PlayerStore>()(
             : [...queue, chosenTrack],
           currentTrack: chosenTrack,
           positionSec: 0,
+          audioPositionSec: null,
+          videoPositionSec: null,
           isPlaying: true,
           resolvedStreamUrl: null,
           resolvedVideoId: null,
           streamDurationSec: null,
+          audioDurationSec: null,
+          videoDurationSec: null,
           routingStatus: "idle",
           queueMode: nextQueueMode,
           playHistory: nextHistory,
@@ -557,7 +741,12 @@ export const usePlayerStore = create<PlayerStore>()(
         const { queue, currentTrack, positionSec } = get();
         if (queue.length === 0) return;
         if (positionSec > 4) {
-          set({ positionSec: 0, lastSeekAt: Date.now() });
+          set((state) => ({
+            positionSec: 0,
+            audioPositionSec: state.mediaMode === "audio" ? 0 : state.audioPositionSec,
+            videoPositionSec: state.mediaMode === "video" ? 0 : state.videoPositionSec,
+            lastSeekAt: Math.max(Date.now(), state.lastSeekAt + 1),
+          }));
           return;
         }
         const idx = queue.findIndex((t) => t.id === currentTrack.id);
@@ -565,22 +754,30 @@ export const usePlayerStore = create<PlayerStore>()(
         set({
           currentTrack: queue[prevIdx],
           positionSec: 0,
+          audioPositionSec: null,
+          videoPositionSec: null,
           isPlaying: true,
           resolvedStreamUrl: null,
           resolvedVideoId: null,
           streamDurationSec: null,
+          audioDurationSec: null,
+          videoDurationSec: null,
           routingStatus: "idle",
         });
       },
 
-      seek: (sec) =>
-        set((s) => ({
-          positionSec: Math.max(
-            0,
-            Math.min(sec, s.streamDurationSec || s.currentTrack.durationSec || 0)
-          ),
-          lastSeekAt: Date.now(),
-        })),
+      seek: (sec) => set((s) => {
+        const positionSec = Math.max(
+          0,
+          Math.min(sec, s.streamDurationSec || s.currentTrack.durationSec || 0)
+        );
+        return {
+          positionSec,
+          audioPositionSec: s.mediaMode === "audio" ? positionSec : s.audioPositionSec,
+          videoPositionSec: s.mediaMode === "video" ? positionSec : s.videoPositionSec,
+          lastSeekAt: Math.max(Date.now(), s.lastSeekAt + 1),
+        };
+      }),
 
       setVolume: (vol) =>
         set({ volume: Math.max(0, Math.min(1, vol)), muted: false }),
@@ -631,6 +828,16 @@ export const usePlayerStore = create<PlayerStore>()(
 
       setWasapiExclusive: (enabled) => set({ wasapiExclusive: enabled }),
       setActiveDevice: (deviceId) => set({ activeDeviceId: deviceId }),
+      setDevices: (devices) =>
+        set((s) => {
+          const stillValid = devices.some((d) => d.id === s.activeDeviceId);
+          const nextActive = stillValid
+            ? s.activeDeviceId
+            : devices.find((d) => d.isDefault)?.id ??
+              devices[0]?.id ??
+              s.activeDeviceId;
+          return { devices, activeDeviceId: nextActive };
+        }),
       setEqEnabled: (enabled) => set({ eqEnabled: enabled }),
 
       setEqBandGain: (index, gainDb) =>
@@ -663,24 +870,40 @@ export const usePlayerStore = create<PlayerStore>()(
       setRoutingState: (
         routingStatus,
         resolvedStreamUrl = null,
-        resolvedVideoId = null
-      ) => set({ routingStatus, resolvedStreamUrl, resolvedVideoId }),
-      setStreamDurationSec: (streamDurationSec) => set({ streamDurationSec }),
+        resolvedVideoId
+      ) => set((s) => ({
+        routingStatus,
+        resolvedStreamUrl,
+        resolvedVideoId: resolvedVideoId === undefined ? s.resolvedVideoId : resolvedVideoId,
+      })),
+      setStreamDurationSec: (duration, mode = "audio") => set((s) => ({
+        streamDurationSec: s.mediaMode === mode ? duration : s.streamDurationSec,
+        audioDurationSec: mode === "audio" ? duration : s.audioDurationSec,
+        videoDurationSec: mode === "video" ? duration : s.videoDurationSec,
+      })),
       setVideoQuality: (videoQuality) => set({ videoQuality }),
       switchToVideoMode: () =>
-        set({
+        set((s) => ({
           mediaMode: "video",
           activeView: "videos",
           videoPipOpen: false,
-          lastSeekAt: Date.now(),
-        }),
+          audioPositionSec: s.mediaMode === "audio" ? s.positionSec : s.audioPositionSec,
+          positionSec: s.mediaMode === "audio" ? (s.videoPositionSec ?? s.positionSec) : s.positionSec,
+          videoPositionSec: s.videoPositionSec ?? s.positionSec,
+          streamDurationSec: s.videoDurationSec,
+          lastSeekAt: Math.max(Date.now(), s.lastSeekAt + 1),
+        })),
       switchToAudioMode: () =>
-        set({
+        set((s) => ({
           mediaMode: "audio",
           activeView: "immersive",
           videoPipOpen: false,
-          lastSeekAt: Date.now(),
-        }),
+          videoPositionSec: s.mediaMode === "video" ? s.positionSec : s.videoPositionSec,
+          positionSec: s.mediaMode === "video" ? (s.audioPositionSec ?? s.positionSec) : s.positionSec,
+          audioPositionSec: s.audioPositionSec ?? s.positionSec,
+          streamDurationSec: s.audioDurationSec,
+          lastSeekAt: Math.max(Date.now(), s.lastSeekAt + 1),
+        })),
 
       mergeSpotifyLibrary: (user, newTracks, newPlaylists) =>
         set((s) => {
@@ -799,9 +1022,13 @@ export const usePlayerStore = create<PlayerStore>()(
             currentTrack: seedTrack,
             isPlaying: true,
             positionSec: 0,
+            audioPositionSec: null,
+            videoPositionSec: null,
             resolvedStreamUrl: null,
             resolvedVideoId: null,
             streamDurationSec: null,
+            audioDurationSec: null,
+            videoDurationSec: null,
             routingStatus: "idle",
             rightPanelOpen: true,
             rightPanelTab: "queue",
@@ -853,6 +1080,14 @@ export const usePlayerStore = create<PlayerStore>()(
     }),
     {
       name: "layam-player-storage",
+      storage: createPlayerStorage(),
+      version: 1,
+      migrate: (saved) => {
+        const value = { ...(saved as Record<string, unknown>) };
+        delete value.authUser;
+        delete value.authToken;
+        return value;
+      },
       partialize: (s) => ({
         tracks: s.tracks,
         playlists: s.playlists,
@@ -863,8 +1098,6 @@ export const usePlayerStore = create<PlayerStore>()(
         crossfadeSec: s.crossfadeSec,
         wasapiExclusive: s.wasapiExclusive,
         videoQuality: s.videoQuality,
-        authUser: s.authUser,
-        authToken: s.authToken,
         spotifyConnected: s.spotifyConnected,
         spotifyUser: s.spotifyUser,
         spotifyClientId: s.spotifyClientId,

@@ -16,7 +16,7 @@ export interface AmbientSettings {
 }
 
 export interface AudioQualityBadge {
-  codec: "FLAC" | "ALAC" | "WAV" | "DSD" | "OGG" | "OPUS" | "AAC" | "MP3";
+  codec: "FLAC" | "ALAC" | "WAV" | "DSD" | "OGG" | "OPUS" | "AAC" | "MP3" | "Unknown";
   bitDepth?: number;
   sampleRateHz: number;
   bitrateKbps?: number;
@@ -87,3 +87,22 @@ export type ActiveView =
   | "immersive"
   | "profile"
   | "settings";
+
+export type SortByOption = "default" | "title" | "artist" | "duration" | "lossless";
+
+export type SleepTimerMode = "off" | "15m" | "30m" | "45m" | "60m" | "end_of_track";
+
+export interface LibraryUndoSnapshot {
+  tracks: Track[];
+  playlists: Playlist[];
+  queue: Track[];
+  selectedPlaylistId: string | null;
+}
+
+export interface UiToastState {
+  id: string;
+  message: string;
+  tone?: "info" | "success" | "error";
+  actionLabel?: string;
+  undoSnapshot?: LibraryUndoSnapshot;
+}

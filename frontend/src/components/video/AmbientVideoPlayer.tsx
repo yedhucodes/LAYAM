@@ -1,3 +1,6 @@
+import { resolveLocalFile } from "../../services/localFiles";
+import { recordDiagnostic } from "../../services/diagnosticLog";
+import { attachVideoAudioAnalysis, detachVideoAudioAnalysis } from "../../services/videoAudioEnergy";
 import {
   Keyboard,
   Maximize,
@@ -14,6 +17,10 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { getApiBase, isTauriRuntime } from "../../services/tauriBridge";
+import {
+  getCachedVideoRoute,
+  resolveTrackVideoRoute,
+} from "../../services/ytRouteResolver";
 import { usePlayerStore } from "../../store/playerStore";
 import { VideoQualityOption } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
@@ -22,6 +29,7 @@ import {
   EdgePalette,
   extractEdgeColorsFromRgba,
   lerpHexColor,
+  maxColorChannelDelta,
 } from "./ambilightSampler";
 import { PLAYBACK_SPEEDS, resolveYouTubeShortcut } from "./videoShortcuts";
 
@@ -44,6 +52,13 @@ export function AmbientVideoPlayer() {
     "#a855f7",
     "#ec4899",
   ]);
+  const lastCommittedPaletteRef = useRef<EdgePalette>([
+    "#06b6d4",
+    "#3b82f6",
+    "#a855f7",
+    "#ec4899",
+  ]);
+  const lastTimeUiSyncMsRef = useRef(0);
 
   const {
     currentTrack,
@@ -58,8 +73,11 @@ export function AmbientVideoPlayer() {
     videoQuality,
     lastSeekAt,
     togglePlay,
+    nextTrack,
+    prevTrack,
     seek,
     setPositionFromAudio,
+    setStreamDurationSec,
     setVolume,
     toggleMute,
     setPlaybackRate,
@@ -76,53 +94,91 @@ export function AmbientVideoPlayer() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [videoBuffering, setVideoBuffering] = useState(true);
-  const [musicVideoId, setMusicVideoId] = useState<string | null>(null);
+  const [musicVideoRoute, setMusicVideoRoute] = useState<{ trackId: string; videoId: string } | null>(null);
   const [apiBase, setApiBase] = useState("");
+  const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
 
   useEffect(() => {
     void getApiBase().then(setApiBase);
   }, []);
+  useEffect(() => {
+    const uri = currentTrack.sourceUri;
+    if (!uri.startsWith("layam-file:")) { setLocalVideoUrl(null); return; }
+    let active = true;
+    void resolveLocalFile(uri).then((url) => { if (active) setLocalVideoUrl(url); }).catch(() => { if (active) setLocalVideoUrl(null); });
+    return () => { active = false; };
+  }, [currentTrack.sourceUri]);
   const [hudText, setHudText] = useState<string | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const [localTime, setLocalTime] = useState(0);
   const [localDuration, setLocalDuration] = useState(currentTrack.durationSec);
   const pendingResumeRef = useRef<number | null>(null);
-  const didApplyResumeRef = useRef(false);
+  const requestPendingSeek = useCallback((video: HTMLVideoElement) => {
+    const pending = pendingResumeRef.current;
+    if (pending === null || video.seeking) return;
+    const target = Number.isFinite(video.duration) && video.duration > 0
+      ? Math.min(pending, Math.max(0, video.duration - 0.25))
+      : pending;
+    if (Math.abs(video.currentTime - target) < 0.75 && video.readyState >= 2) {
+      pendingResumeRef.current = null;
+      return;
+    }
+    const seekable = target === 0 || Array.from({ length: video.seekable.length }, (_, index) => index)
+      .some((index) => video.seekable.start(index) <= target && video.seekable.end(index) >= target);
+    if (!seekable) return;
+    try {
+      video.currentTime = target;
+    } catch {
+      // Keep the target pending until this source becomes seekable.
+    }
+  }, []);
+
+  useEffect(() => {
+    const position = usePlayerStore.getState().positionSec;
+    setLocalTime(position);
+    pendingResumeRef.current = position;
+  }, [currentTrack.id]);
 
   // Resolve actual Music Video (not static Topic audio cover) when switching a song to Video
   useEffect(() => {
-    if (currentTrack.video?.streamUrl) {
-      setMusicVideoId(null);
+    if (currentTrack.video?.streamUrl || currentTrack.sourceUri.startsWith("layam-file:")) {
+      setMusicVideoRoute(null);
       return;
     }
-    let cancelled = false;
+    const cached = getCachedVideoRoute(currentTrack.id);
+    if (cached) {
+      setMusicVideoRoute({ trackId: currentTrack.id, videoId: cached.videoId });
+      if (cached.durationSec && cached.durationSec > 10) {
+        setLocalDuration(cached.durationSec);
+        setStreamDurationSec(cached.durationSec, "video");
+      }
+      return;
+    }
+    const controller = new AbortController();
     setVideoBuffering(true);
-    setMusicVideoId(null);
+    setMusicVideoRoute(null);
     setLocalDuration(currentTrack.durationSec);
-    const params = new URLSearchParams({
-      artist: currentTrack.artist,
-      title: currentTrack.title,
-      duration: String(currentTrack.durationSec),
-      quality: String(parseInt(videoQuality, 10) || 720),
-    });
-    getApiBase()
-      .then((base) => fetch(`${base}/api/yt/resolve-video?${params.toString()}`))
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { videoId?: string; durationSec?: number } | null) => {
-        if (!cancelled) {
-          setMusicVideoId(data?.videoId ?? resolvedVideoId);
+    const qHeight = parseInt(videoQuality, 10) || 720;
+    void resolveTrackVideoRoute(currentTrack, qHeight, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          const videoId = data?.videoId ?? resolvedVideoId;
+          setMusicVideoRoute(videoId ? { trackId: currentTrack.id, videoId } : null);
           if (data?.durationSec && data.durationSec > 10) {
             setLocalDuration(data.durationSec);
+            setStreamDurationSec(data.durationSec, "video");
           }
         }
       })
       .catch(() => {
-        if (!cancelled) setMusicVideoId(resolvedVideoId);
+        if (!controller.signal.aborted && resolvedVideoId) {
+          setMusicVideoRoute({ trackId: currentTrack.id, videoId: resolvedVideoId });
+        }
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [currentTrack.id, currentTrack.artist, currentTrack.title, currentTrack.video?.streamUrl, resolvedVideoId]);
+  }, [currentTrack, resolvedVideoId, videoQuality, setStreamDurationSec]);
 
   const flashHud = useCallback((text: string) => {
     setHudText(text);
@@ -139,29 +195,44 @@ export function AmbientVideoPlayer() {
   }, []);
 
   const qualityHeight = parseInt(videoQuality, 10) || 1080;
-  const activeYtVid = musicVideoId ?? resolvedVideoId;
+  const activeYtVid = musicVideoRoute?.trackId === currentTrack.id
+    ? musicVideoRoute.videoId
+    : resolvedVideoId;
   const streamUrl =
-    currentTrack.video?.streamUrl ??
+    localVideoUrl ?? currentTrack.video?.streamUrl ??
     (activeYtVid && (!isTauriRuntime() || apiBase)
       ? `${apiBase}/api/yt/stream?id=${encodeURIComponent(activeYtVid)}&quality=${qualityHeight}`
       : undefined);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    return () => {
+      if (video) detachVideoAudioAnalysis(video);
+    };
+  }, [streamUrl]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (ambientSettings.enabled && !video.paused) {
+      attachVideoAudioAnalysis(video);
+    } else if (!ambientSettings.enabled) {
+      detachVideoAudioAnalysis(video);
+    }
+  }, [ambientSettings.enabled, streamUrl]);
 
   // Sync manual seeks (e.g. bottom dock scrubber or lyrics tap) into <video>
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !lastSeekAt) return;
     const target = usePlayerStore.getState().positionSec;
-    if (Number.isFinite(v.duration) && v.duration > 0) {
-      v.currentTime = Math.max(0, Math.min(target, Math.max(0, v.duration - 0.25)));
-    } else {
-      v.currentTime = Math.max(0, target);
-    }
-  }, [lastSeekAt]);
+    pendingResumeRef.current = target;
+    requestPendingSeek(v);
+  }, [lastSeekAt, requestPendingSeek]);
 
   // Sync play/pause, volume, and playbackRate with <video>
   useEffect(() => {
-    pendingResumeRef.current = null;
-    didApplyResumeRef.current = false;
+    pendingResumeRef.current = usePlayerStore.getState().positionSec;
   }, [streamUrl]);
 
   // Automatic 6s stall fallback from 1080p -> 720p fast-start
@@ -183,28 +254,21 @@ export function AmbientVideoPlayer() {
     v.volume = muted ? 0 : volume;
     v.playbackRate = playbackRate;
     if (isPlaying) {
-      v.play().catch(() => {});
+      void v.play().catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        recordDiagnostic("video playback", error instanceof Error ? error.message : "Play request failed", {
+          source: currentTrack.source,
+        });
+        if (error instanceof DOMException && error.name === "NotAllowedError") {
+          usePlayerStore.setState({ isPlaying: false });
+        }
+      });
     } else {
       v.pause();
     }
   }, [isPlaying, volume, muted, playbackRate, streamUrl]);
 
-  // Smooth 60fps seekbar time sync while video is playing
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v || !isPlaying) return;
-    let raf = 0;
-    const syncTime = () => {
-      if (v && !v.paused) {
-        setLocalTime(v.currentTime);
-      }
-      raf = requestAnimationFrame(syncTime);
-    };
-    raf = requestAnimationFrame(syncTime);
-    return () => cancelAnimationFrame(raf);
-  }, [isPlaying]);
-
-  // Real-time 4-edge Ambilight sampler (paused automatically in fullscreen)
+  // Real-time 4-edge Ambilight sampler (paused in fullscreen or hidden tabs)
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !ambientSettings.enabled || isFullscreen) return;
@@ -228,7 +292,12 @@ export function AmbientVideoPlayer() {
     const sampleFrame = () => {
       if (!active) return;
       const now = performance.now();
-      if (now - lastSampleMs >= 33 && v.readyState >= 2 && !v.paused) {
+      if (
+        !document.hidden &&
+        now - lastSampleMs >= 33 &&
+        v.readyState >= 2 &&
+        !v.paused
+      ) {
         lastSampleMs = now;
         try {
           ctx.drawImage(v, 0, 0, 32, 18);
@@ -242,11 +311,18 @@ export function AmbientVideoPlayer() {
             lerpHexColor(prev[3], raw[3], 0.16),
           ];
           smoothedRef.current = next;
-          setAmbientEdgeColors(next);
+          if (maxColorChannelDelta(lastCommittedPaletteRef.current, next) >= 4) {
+            lastCommittedPaletteRef.current = next;
+            setAmbientEdgeColors(next);
+          }
         } catch {
           // Cross-origin fallback: gently pulse track accent colors
           const [c1, c2, c3] = currentTrack.accentColors;
-          setAmbientEdgeColors([c1, c2, c3, c1]);
+          const fallback: EdgePalette = [c1, c2, c3, c1];
+          if (maxColorChannelDelta(lastCommittedPaletteRef.current, fallback) >= 4) {
+            lastCommittedPaletteRef.current = fallback;
+            setAmbientEdgeColors(fallback);
+          }
         }
       }
 
@@ -298,10 +374,18 @@ export function AmbientVideoPlayer() {
     }
   }, []);
 
-  // YouTube-style keyboard shortcuts
+  // YouTube-style keyboard shortcuts (single-owner in video mode; yields to dialogs/modals/inputs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "?") return;
+      if (
+        document.querySelector("dialog[open]") ||
+        document.querySelector('[data-shortcuts-modal-open="true"]')
+      ) {
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -330,6 +414,18 @@ export function AmbientVideoPlayer() {
       });
 
       if (!action) return;
+      if (action.type === "escape") {
+        if (showHelp) {
+          e.preventDefault();
+          setShowHelp(false);
+        } else if (videoTheaterMode) {
+          e.preventDefault();
+          setVideoTheaterMode(false);
+          flashHud("Default View");
+        }
+        return;
+      }
+
       e.preventDefault();
       setControlsVisible(true);
 
@@ -350,6 +446,14 @@ export function AmbientVideoPlayer() {
           break;
         case "toggle_mute":
           toggleMute();
+          flashHud(action.hud);
+          break;
+        case "next_track":
+          nextTrack();
+          flashHud(action.hud);
+          break;
+        case "prev_track":
+          prevTrack();
           flashHud(action.hud);
           break;
         case "toggle_fullscreen":
@@ -389,9 +493,12 @@ export function AmbientVideoPlayer() {
     isPlaying,
     playbackRate,
     videoTheaterMode,
+    showHelp,
     isFullscreen,
     ambientSettings.enabled,
     togglePlay,
+    nextTrack,
+    prevTrack,
     seek,
     setVolume,
     toggleMute,
@@ -408,7 +515,7 @@ export function AmbientVideoPlayer() {
     <motion.div
       ref={containerRef}
       layout
-      transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
       onMouseMove={() => setControlsVisible(true)}
       onMouseLeave={() => setControlsVisible(false)}
       className={`relative w-full flex flex-col items-center justify-center overflow-hidden ${
@@ -427,7 +534,7 @@ export function AmbientVideoPlayer() {
             opacity: glowOpacity,
             filter: `blur(${ambientSettings.blurPx}px) saturate(165%)`,
           }}
-          className="pointer-events-none absolute inset-0 -z-0 transition-opacity duration-500"
+          className="pointer-events-none absolute inset-0 -z-0 transition-opacity duration-300"
         >
           <div
             style={{ background: topCol }}
@@ -451,7 +558,7 @@ export function AmbientVideoPlayer() {
       {/* Liquid Glass Video Frame (fits screen in Theater Mode; pure black in Fullscreen) */}
       <motion.div
         layout
-        transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         style={
           !isFullscreen && ambientSettings.enabled
             ? {
@@ -479,73 +586,84 @@ export function AmbientVideoPlayer() {
           onLoadedData={() => setVideoBuffering(false)}
           onCanPlay={(e) => {
             setVideoBuffering(false);
-            const v = e.currentTarget;
-            const pending = pendingResumeRef.current;
-            if (
-              pending !== null &&
-              !didApplyResumeRef.current &&
-              v.seekable.length > 0 &&
-              v.seekable.end(0) >= pending
-            ) {
-              v.currentTime = pending;
-              didApplyResumeRef.current = true;
-              pendingResumeRef.current = null;
-            }
+            requestPendingSeek(e.currentTarget);
           }}
           onProgress={(e) => {
-            const v = e.currentTarget;
-            const pending = pendingResumeRef.current;
-            if (
-              pending !== null &&
-              !didApplyResumeRef.current &&
-              v.seekable.length > 0 &&
-              v.seekable.end(0) >= pending
-            ) {
-              v.currentTime = pending;
-              didApplyResumeRef.current = true;
-              pendingResumeRef.current = null;
-            }
+            requestPendingSeek(e.currentTarget);
           }}
           onCanPlayThrough={() => setVideoBuffering(false)}
-          onPlaying={() => setVideoBuffering(false)}
-          onSeeked={() => setVideoBuffering(false)}
-          onError={() => setVideoBuffering(false)}
+          onPlaying={(event) => {
+            setVideoBuffering(false);
+            if (ambientSettings.enabled) attachVideoAudioAnalysis(event.currentTarget);
+          }}
+          onSeeked={(e) => {
+            setVideoBuffering(false);
+            const cur = e.currentTarget.currentTime;
+            const pending = pendingResumeRef.current;
+            if (pending !== null && Math.abs(cur - pending) > 1) return;
+            pendingResumeRef.current = null;
+            lastTimeUiSyncMsRef.current = performance.now();
+            setLocalTime(cur);
+            setPositionFromAudio(cur, "video");
+          }}
+          onEnded={() => nextTrack()}
+          onError={(event) => {
+            setVideoBuffering(false);
+            if (!streamUrl) return;
+            const video = event.currentTarget;
+            recordDiagnostic("video playback", "Video stream could not load", {
+              mediaErrorCode: video.error?.code ?? null,
+              networkState: video.networkState,
+              readyState: video.readyState,
+              source: currentTrack.source,
+              online: navigator.onLine,
+            });
+            if (currentTrack.source === "spotify") switchToAudioMode();
+          }}
           onDurationChange={(e) => {
             const v = e.currentTarget;
+            if (v.currentSrc && v.currentSrc !== v.src) return;
             if (
               Number.isFinite(v.duration) &&
               v.duration >= Math.max(15, currentTrack.durationSec * 0.5)
             ) {
               setLocalDuration(v.duration);
+              setStreamDurationSec(v.duration, "video");
             }
           }}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
             if (!v.paused && !v.seeking) {
+              const pending = pendingResumeRef.current;
+              if (pending !== null) {
+                if (Math.abs(v.currentTime - pending) > 1) return;
+                pendingResumeRef.current = null;
+              }
+              const state = usePlayerStore.getState();
+              if (Date.now() - state.lastSeekAt < 1000 && Math.abs(v.currentTime - state.positionSec) > 1) {
+                return;
+              }
+              const now = performance.now();
+              if (now - lastTimeUiSyncMsRef.current < 200) return;
+              lastTimeUiSyncMsRef.current = now;
               setLocalTime(v.currentTime);
               if (v.currentTime > localDuration) {
                 setLocalDuration(v.currentTime);
               }
-              setPositionFromAudio(v.currentTime);
+              setPositionFromAudio(v.currentTime, "video");
             }
           }}
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
+            if (v.currentSrc && v.currentSrc !== v.src) return;
             if (
               Number.isFinite(v.duration) &&
               v.duration >= Math.max(15, currentTrack.durationSec * 0.5)
             ) {
               setLocalDuration(v.duration);
+              setStreamDurationSec(v.duration, "video");
             }
-            const resumeAt = usePlayerStore.getState().positionSec;
-            if (resumeAt > 0 && resumeAt < (v.duration || Infinity)) {
-              if (v.seekable.length > 0 && v.seekable.end(0) >= resumeAt) {
-                v.currentTime = resumeAt;
-                didApplyResumeRef.current = true;
-              } else {
-                pendingResumeRef.current = resumeAt;
-              }
-            }
+            requestPendingSeek(v);
           }}
           className="w-full h-full object-contain cursor-pointer"
         />
@@ -570,7 +688,9 @@ export function AmbientVideoPlayer() {
               </div>
               <div className="text-center space-y-1">
                 <p className="text-xs font-semibold tracking-wider text-white">
-                  {activeYtVid ? `Buffering ${videoQuality} Stream` : "Finding Official Video"}
+                  {activeYtVid
+                    ? `Resolving HD stream → Negotiating ${videoQuality} buffer...`
+                    : "Resolving HD stream → Finding Official Video..."}
                 </p>
                 <div className="h-1 w-36 overflow-hidden rounded-full bg-white/15 mx-auto">
                   <motion.div
@@ -636,6 +756,7 @@ export function AmbientVideoPlayer() {
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">Space</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">K</kbd></span><span>Play / Pause</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">J</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">L</kbd></span><span>Seek ±10s</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">←</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">→</kbd></span><span>Seek ±5s</span>
+                <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">N</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">P</kbd></span><span>Next / Prev Track</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">↑</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">↓</kbd></span><span>Volume ±5%</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">M</kbd></span><span>Mute / Unmute</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">F</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">T</kbd></span><span>Fullscreen / Theater</span>
@@ -643,6 +764,7 @@ export function AmbientVideoPlayer() {
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">0</kbd>–<kbd className="px-1.5 py-0.5 rounded bg-white/15">9</kbd></span><span>Jump 0%–90%</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">&lt;</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">&gt;</kbd></span><span>Speed 0.5x–2x</span>
                 <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">,</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-white/15">.</kbd></span><span>Frame step (paused)</span>
+                <span><kbd className="px-1.5 py-0.5 rounded bg-white/15">Esc</kbd></span><span>Close / Exit Theater</span>
               </div>
               </motion.div>
             </motion.div>
@@ -661,7 +783,9 @@ export function AmbientVideoPlayer() {
                 {videoQuality} • {currentTrack.video?.fps ?? 60}fps
               </span>
               <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/80">
-                {currentTrack.source === "youtube" || resolvedVideoId ? "YT AD-FREE" : "LOCAL VIDEO"}
+                {currentTrack.source === "youtube" || Boolean(activeYtVid)
+                  ? "YT AD-FREE"
+                  : "LOCAL VIDEO"}
               </span>
             </div>
             <h3 className="text-sm font-semibold text-white truncate mt-1">
@@ -735,16 +859,36 @@ export function AmbientVideoPlayer() {
                 variant="primary"
                 onClick={togglePlay}
                 aria-label={isPlaying ? "Pause video" : "Play video"}
-                className="!p-2"
+                className="!p-0 min-h-[44px] min-w-[44px]"
               >
-                {isPlaying ? (
-                  <Pause className="h-4 w-4 fill-current" />
-                ) : (
-                  <Play className="h-4 w-4 fill-current translate-x-px" />
-                )}
+                <AnimatePresence mode="wait" initial={false}>
+                  {isPlaying ? (
+                    <motion.span
+                      key="pause"
+                      initial={{ scale: 0.65, rotate: -25, opacity: 0 }}
+                      animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                      exit={{ scale: 0.65, rotate: 25, opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="inline-flex"
+                    >
+                      <Pause className="h-4 w-4 fill-current" />
+                    </motion.span>
+                  ) : (
+                    <motion.span
+                      key="play"
+                      initial={{ scale: 0.65, rotate: 25, opacity: 0 }}
+                      animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                      exit={{ scale: 0.65, rotate: -25, opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="inline-flex"
+                    >
+                      <Play className="h-4 w-4 fill-current translate-x-px" />
+                    </motion.span>
+                  )}
+                </AnimatePresence>
               </LiquidGlassButton>
 
-              <span className="text-xs font-mono text-white/75">
+              <span className="text-xs font-mono tabular-nums text-white/75">
                 {Math.floor(localTime / 60)}:
                 {Math.floor(localTime % 60)
                   .toString()
@@ -755,11 +899,51 @@ export function AmbientVideoPlayer() {
                   .padStart(2, "0")}
               </span>
 
-              {muted || volume === 0 ? (
-                <VolumeX className="h-4 w-4 text-white/60 ml-2" />
-              ) : (
-                <Volume2 className="h-4 w-4 text-white/60 ml-2" />
-              )}
+              <div className="flex items-center gap-1.5 ml-1">
+                <LiquidGlassButton
+                  variant="ghost"
+                  onClick={toggleMute}
+                  aria-label={muted || volume === 0 ? "Unmute video" : "Mute video"}
+                  title={muted || volume === 0 ? "Unmute video" : "Mute video"}
+                  className="!p-1.5"
+                >
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.span
+                      key={muted || volume === 0 ? "muted" : "unmuted"}
+                      initial={{ scale: 0.72, opacity: 0 }}
+                      animate={{ scale: 1, opacity: 1 }}
+                      exit={{ scale: 0.72, opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="inline-flex"
+                    >
+                      {muted || volume === 0 ? (
+                        <VolumeX className="h-4 w-4 text-white/80" />
+                      ) : (
+                        <Volume2 className="h-4 w-4 text-white/80" />
+                      )}
+                    </motion.span>
+                  </AnimatePresence>
+                </LiquidGlassButton>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => setVolume(Number(e.target.value))}
+                  aria-label="Video volume"
+                  style={
+                    {
+                      "--attr-min": 0,
+                      "--attr-max": 1,
+                      "--control-value": muted ? 0 : volume,
+                      "--slider-fill-color":
+                        !isFullscreen && ambientSettings.enabled ? topCol : "#38bdf8",
+                    } as CSSProperties
+                  }
+                  className="liquid-slider !w-16 sm:!w-20 !h-3.5"
+                />
+              </div>
             </div>
 
             <div className="flex items-center gap-2">

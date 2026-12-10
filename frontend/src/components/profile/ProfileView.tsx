@@ -90,10 +90,10 @@ export function ProfileView({
   return (
     <motion.div
       key="profile-view"
-      initial={{ opacity: 0, y: 12 }}
+      initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -10 }}
-      transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+      exit={{ opacity: 0, y: -8 }}
+      transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
       className="space-y-6 pb-8"
     >
       {/* Profile Identity Header */}
@@ -164,7 +164,7 @@ export function ProfileView({
             <RollingNumber value={Math.max(totalPlaysCount, playHistory.length)} />
           </p>
           <p className="text-[11px] text-zinc-500">
-            {playHistory.length} recent unique tracks
+            <RollingNumber value={playHistory.length} /> recent unique tracks
           </p>
         </div>
 
@@ -212,7 +212,7 @@ export function ProfileView({
                   key={g.id}
                   type="button"
                   onClick={() => toggleGenre(g.id)}
-                  className={`px-3 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                  className={`glass-interactive px-3 py-1 rounded-full text-[11px] font-medium border cursor-pointer ${
                     active
                       ? "bg-emerald-400/20 border-emerald-400/50 text-emerald-200 font-semibold"
                       : "bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white"
@@ -235,15 +235,21 @@ export function ProfileView({
             </p>
           ) : (
             <div className="grid grid-cols-2 gap-2">
-              {topArtists.map(([artist, weight]) => (
-                <button
+              {topArtists.map(([artist, weight], idx) => (
+                <motion.button
                   key={artist}
                   type="button"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.2,
+                    delay: Math.min(idx * 0.025, 0.15),
+                  }}
                   onClick={() => {
                     setSearchQuery(artist);
                     setActiveView("home");
                   }}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-left transition cursor-pointer"
+                  className="glass-interactive flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-left cursor-pointer"
                 >
                   <span className="text-xs font-medium text-white capitalize truncate">
                     {artist}
@@ -251,7 +257,7 @@ export function ProfileView({
                   <span className="font-mono text-[10px] text-emerald-300 shrink-0">
                     +{weight.toFixed(1)}
                   </span>
-                </button>
+                </motion.button>
               ))}
             </div>
           )}
@@ -260,28 +266,41 @@ export function ProfileView({
 
       {/* All-in-One Library Tabs: Liked Songs / History / Playlists */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2 border-b border-white/10 pb-2.5">
+        <div className="flex items-center gap-2 border-b border-white/10 pb-2.5 flex-wrap">
           {(
             [
-              { id: "liked", label: `Liked Songs (${likedTracks.length})`, icon: Heart },
-              { id: "history", label: `Listening History (${playHistory.length})`, icon: History },
-              { id: "playlists", label: `Playlists (${playlists.length})`, icon: ListMusic },
+              { id: "liked", label: "Liked Songs", count: likedTracks.length, icon: Heart },
+              { id: "history", label: "Listening History", count: playHistory.length, icon: History },
+              { id: "playlists", label: "Playlists", count: playlists.length, icon: ListMusic },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
-                  activeTab === tab.id
-                    ? "bg-zinc-100 text-zinc-950 font-semibold"
+                className={`relative inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition-colors duration-200 cursor-pointer ${
+                  isActive
+                    ? "text-zinc-950 font-semibold"
                     : "bg-white/[0.06] text-zinc-300 hover:bg-white/[0.12]"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
-                {tab.label}
+                {isActive && (
+                  <motion.span
+                    layoutId="profile-tab-pill"
+                    transition={{ type: "spring", stiffness: 400, damping: 30 }}
+                    className="absolute inset-0 rounded-full bg-zinc-100"
+                  />
+                )}
+                <span className="relative z-10 inline-flex items-center gap-1.5">
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{tab.label}</span>
+                  <span>
+                    (<RollingNumber value={tab.count} />)
+                  </span>
+                </span>
               </button>
             );
           })}
@@ -294,10 +313,16 @@ export function ProfileView({
                 No liked songs yet. Tap the heart icon on any track to save it here.
               </div>
             ) : (
-              likedTracks.map((track) => (
-                <div
+              likedTracks.map((track, idx) => (
+                <motion.div
                   key={track.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-white/[0.06] transition"
+                  initial={{ opacity: 0, x: -8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{
+                    duration: 0.2,
+                    delay: Math.min(idx * 0.025, 0.22),
+                  }}
+                  className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-white/[0.06] transition-colors duration-200"
                 >
                   <button
                     type="button"
@@ -323,7 +348,7 @@ export function ProfileView({
                       type="button"
                       onClick={() => onStartRadio(track)}
                       title="Start Song Radio"
-                      className="p-1.5 rounded-full text-zinc-400 hover:text-emerald-300 hover:bg-white/10 cursor-pointer"
+                      className="glass-interactive p-1.5 rounded-full text-zinc-400 hover:text-emerald-300 hover:bg-white/10 cursor-pointer"
                     >
                       <Radio className="h-3.5 w-3.5" />
                     </button>
@@ -331,12 +356,12 @@ export function ProfileView({
                       type="button"
                       onClick={() => toggleLike(track.id)}
                       title="Remove from Liked"
-                      className="p-1.5 rounded-full text-pink-400 hover:bg-white/10 cursor-pointer"
+                      className="glass-interactive p-1.5 rounded-full text-pink-400 hover:bg-white/10 cursor-pointer"
                     >
                       <Heart className="h-3.5 w-3.5 fill-current" />
                     </button>
                   </div>
-                </div>
+                </motion.div>
               ))
             )}
           </div>
@@ -349,12 +374,18 @@ export function ProfileView({
                 Your listening history will appear here after you play songs.
               </div>
             ) : (
-              playHistory.map((item) => {
+              playHistory.map((item, idx) => {
                 const matchedTrack = tracks.find((t) => t.id === item.trackId);
                 return (
-                  <div
+                  <motion.div
                     key={`${item.trackId}-${item.playedAt}`}
-                    className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-white/[0.06] transition"
+                    initial={{ opacity: 0, x: -8 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{
+                      duration: 0.2,
+                      delay: Math.min(idx * 0.025, 0.22),
+                    }}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-white/[0.06] transition-colors duration-200"
                   >
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-semibold text-white truncate">
@@ -368,13 +399,13 @@ export function ProfileView({
                       <button
                         type="button"
                         onClick={() => onSelectTrack(matchedTrack)}
-                        className="p-1.5 rounded-full bg-white/[0.08] text-white hover:bg-white/20 cursor-pointer shrink-0"
+                        className="glass-interactive p-1.5 rounded-full bg-white/[0.08] text-white hover:bg-white/20 cursor-pointer shrink-0"
                         title="Play again"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                       </button>
                     )}
-                  </div>
+                  </motion.div>
                 );
               })
             )}
@@ -406,15 +437,21 @@ export function ProfileView({
             </form>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {playlists.map((pl) => (
-                <button
+              {playlists.map((pl, idx) => (
+                <motion.button
                   key={pl.id}
                   type="button"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.2,
+                    delay: Math.min(idx * 0.025, 0.22),
+                  }}
                   onClick={() => {
                     setSelectedPlaylistId(pl.id);
                     setActiveView("home");
                   }}
-                  className="flex items-center gap-3 p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left transition cursor-pointer"
+                  className="glass-interactive flex items-center gap-3 p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-left cursor-pointer"
                 >
                   <div className="h-11 w-11 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
                     <Disc3 className="h-5 w-5 text-zinc-200" />
@@ -424,10 +461,10 @@ export function ProfileView({
                       {pl.name}
                     </p>
                     <p className="text-[11px] text-zinc-400">
-                      {pl.trackIds.length} tracks
+                      <RollingNumber value={pl.trackIds.length} /> tracks
                     </p>
                   </div>
-                </button>
+                </motion.button>
               ))}
             </div>
           </div>

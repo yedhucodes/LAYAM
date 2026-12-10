@@ -1,8 +1,11 @@
 import { useEffect, useRef } from "react";
+import { getLiveBassEnergy } from "../../services/webAudioDsp";
+import { getLiveVideoBassEnergy } from "../../services/videoAudioEnergy";
 
 interface FluidShaderCanvasProps {
   colors: [string, string, string];
-  bassEnergy: number;
+  bassEnergy?: number;
+  audioSource?: "audio" | "video";
   isPlaying: boolean;
   intensity?: number;
 }
@@ -98,12 +101,13 @@ void main() {
 export function FluidShaderCanvas({
   colors,
   bassEnergy,
+  audioSource = "audio",
   isPlaying,
   intensity = 0.85,
 }: FluidShaderCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stateRef = useRef({ colors, bassEnergy, isPlaying, intensity });
-  stateRef.current = { colors, bassEnergy, isPlaying, intensity };
+  const stateRef = useRef({ colors, bassEnergy, audioSource, isPlaying, intensity });
+  stateRef.current = { colors, bassEnergy, audioSource, isPlaying, intensity };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -152,15 +156,23 @@ export function FluidShaderCanvas({
     let raf = 0;
     let timeAcc = 0;
     let last = performance.now();
-    let smoothedBass = 0.2;
+    let lastDraw = 0;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const lowPower = window.matchMedia("(max-width: 760px)").matches ||
+      (navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4);
+    const frameMs = reducedMotion ? 250 : lowPower ? 1000 / 30 : 0;
+    let smoothedBass = 0;
     let curC1 = hexToRgbNorm(stateRef.current.colors[0]);
     let curC2 = hexToRgbNorm(stateRef.current.colors[1]);
     let curC3 = hexToRgbNorm(stateRef.current.colors[2]);
 
     const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      canvas.width = Math.floor(window.innerWidth * dpr);
-      canvas.height = Math.floor(window.innerHeight * dpr);
+      const dpr = Math.min(window.devicePixelRatio || 1, lowPower ? 1 : 1.5);
+      const width = Math.max(1, Math.floor(window.innerWidth * dpr));
+      const height = Math.max(1, Math.floor(window.innerHeight * dpr));
+      if (canvas.width === width && canvas.height === height) return;
+      canvas.width = width;
+      canvas.height = height;
       gl.viewport(0, 0, canvas.width, canvas.height);
     };
     resize();
@@ -177,17 +189,40 @@ export function FluidShaderCanvas({
     ];
 
     const render = (now: number) => {
+      if (document.hidden) {
+        last = now;
+        raf = requestAnimationFrame(render);
+        return;
+      }
+      if (frameMs && now - lastDraw < frameMs) {
+        raf = requestAnimationFrame(render);
+        return;
+      }
+      lastDraw = now;
+
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const {
         colors: c,
         bassEnergy: b,
+        audioSource: source,
         isPlaying: playing,
         intensity: inten,
       } = stateRef.current;
 
-      timeAcc += dt * (playing ? 1.0 : 0.25);
-      smoothedBass += (b - smoothedBass) * 0.12;
+      const liveBass = playing
+        ? source === "video" ? getLiveVideoBassEnergy() : getLiveBassEnergy()
+        : 0;
+      const targetBass = reducedMotion || !playing
+        ? 0
+        : liveBass > 0
+        ? liveBass
+        : typeof b === "number"
+        ? b
+        : 0;
+
+      timeAcc += reducedMotion || !playing ? 0 : dt;
+      smoothedBass += (targetBass - smoothedBass) * 0.12;
 
       const colorSmooth = 1 - Math.exp(-dt * 3.5);
       curC1 = lerp3(curC1, hexToRgbNorm(c[0]), colorSmooth);
@@ -195,7 +230,7 @@ export function FluidShaderCanvas({
       curC3 = lerp3(curC3, hexToRgbNorm(c[2]), colorSmooth);
 
       gl.uniform1f(uTime, timeAcc);
-      gl.uniform1f(uBass, playing ? smoothedBass : 0.12);
+      gl.uniform1f(uBass, smoothedBass);
       gl.uniform1f(uIntensity, inten);
       gl.uniform3f(uC1, curC1[0], curC1[1], curC1[2]);
       gl.uniform3f(uC2, curC2[0], curC2[1], curC2[2]);

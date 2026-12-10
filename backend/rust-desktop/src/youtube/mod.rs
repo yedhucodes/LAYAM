@@ -2,6 +2,7 @@ use crate::library::{ScannedQuality, ScannedTrack};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -9,13 +10,19 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn resolve_yt_dlp_bin() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("yt-dlp.exe")))
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "yt-dlp".to_string())
+static YT_DLP_BIN_CACHE: OnceLock<String> = OnceLock::new();
+
+pub fn resolve_yt_dlp_bin() -> &'static str {
+    YT_DLP_BIN_CACHE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join("yt-dlp.exe")))
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "yt-dlp".to_string())
+        })
+        .as_str()
 }
 
 fn yt_dlp_command() -> Command {

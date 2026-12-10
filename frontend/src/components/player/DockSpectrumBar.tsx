@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { readLiveFftBins } from "../../services/webAudioDsp";
+import { readLiveFftBinsInto } from "../../services/webAudioDsp";
 import { usePlayerStore } from "../../store/playerStore";
 
 interface DockSpectrumBarProps {
@@ -33,6 +33,7 @@ export function DockSpectrumBar({ colors, isPlaying }: DockSpectrumBarProps) {
     const maxBars = 140;
     const smoothBins = new Float32Array(maxBars).fill(0.06);
     const peakHeights = new Float32Array(maxBars).fill(0.06);
+    const liveFftScratch = new Float32Array(32);
     let width = 0;
     let height = 0;
 
@@ -54,12 +55,20 @@ export function DockSpectrumBar({ colors, isPlaying }: DockSpectrumBarProps) {
     let lastTime = performance.now();
 
     const render = (now: number) => {
+      if (document.hidden) {
+        lastTime = now;
+        rafId = window.requestAnimationFrame(render);
+        return;
+      }
+
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
 
       const active = playingRef.current;
-      const liveBins = active ? readLiveFftBins(32) : null;
-      const bins = liveBins ?? usePlayerStore.getState().fftBins;
+      const hasLive = active ? readLiveFftBinsInto(liveFftScratch) : false;
+      const bins: Float32Array | number[] = hasLive
+        ? liveFftScratch
+        : usePlayerStore.getState().fftBins;
       const [rawC1, rawC2, rawC3] = colorsRef.current;
 
       const c1 = isNeutralGray(rawC1) ? "#34d399" : rawC1;

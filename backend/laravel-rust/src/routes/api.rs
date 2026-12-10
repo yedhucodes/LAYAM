@@ -1,4 +1,4 @@
-use crate::http::handlers::{auth, lyrics, sync, youtube};
+use crate::http::handlers::{lyrics, sync, youtube};
 use laravel::prelude::*;
 
 pub fn api(route: &mut Router) {
@@ -9,9 +9,6 @@ pub fn api(route: &mut Router) {
         })
     });
 
-    route.post("/auth/register", auth::register);
-    route.post("/auth/login", auth::login);
-    route.get("/auth/me", auth::me);
 
     route.get("/lyrics", lyrics::show);
     route.get("/yt/resolve", youtube::resolve);

@@ -1,10 +1,75 @@
 use crate::youtube::yt_dlp_async_command;
 use serde_json::json;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
+const METADATA_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedResponse {
+    status: &'static str,
+    body: serde_json::Value,
+    expires_at: Instant,
+}
+
+static METADATA_CACHE: OnceLock<RwLock<HashMap<String, CachedResponse>>> = OnceLock::new();
+
+fn metadata_cache() -> &'static RwLock<HashMap<String, CachedResponse>> {
+    METADATA_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_get_at(
+    cache: &RwLock<HashMap<String, CachedResponse>>,
+    key: &str,
+    now: Instant,
+) -> Option<(&'static str, serde_json::Value)> {
+    let guard = cache.read().ok()?;
+    let entry = guard.get(key)?;
+    if entry.expires_at > now {
+        Some((entry.status, entry.body.clone()))
+    } else {
+        None
+    }
+}
+
+fn cache_put_at(
+    cache: &RwLock<HashMap<String, CachedResponse>>,
+    key: String,
+    status: &'static str,
+    body: serde_json::Value,
+    now: Instant,
+    ttl: Duration,
+) {
+    if let Ok(mut guard) = cache.write() {
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= METADATA_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            CachedResponse {
+                status,
+                body,
+                expires_at: now + ttl,
+            },
+        );
+    }
+}
 
 fn cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -15,11 +80,69 @@ fn cache_dir() -> PathBuf {
     dir
 }
 
-static IN_FLIGHT_CACHE: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::OnceLock::new();
+fn cleanup_stale_part_files_in(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".part") || name.contains(".tmp.") {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
 
-fn in_flight_set() -> &'static std::sync::Mutex<HashSet<String>> {
-    IN_FLIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+static IN_FLIGHT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+
+fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+    IN_FLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum CoalesceSlot {
+    Leader(Arc<Notify>),
+    Follower(OwnedNotified),
+}
+
+fn acquire_download_slot(
+    map_lock: &Mutex<HashMap<String, Arc<Notify>>>,
+    key: &str,
+) -> Option<CoalesceSlot> {
+    let mut map = map_lock.lock().ok()?;
+    if let Some(existing) = map.get(key) {
+        // Register waiter BEFORE dropping the map lock so no notification can be missed
+        let notified = Arc::clone(existing).notified_owned();
+        Some(CoalesceSlot::Follower(notified))
+    } else {
+        let notify = Arc::new(Notify::new());
+        map.insert(key.to_string(), Arc::clone(&notify));
+        Some(CoalesceSlot::Leader(notify))
+    }
+}
+
+fn release_download_slot(
+    map_lock: &Mutex<HashMap<String, Arc<Notify>>>,
+    key: &str,
+    notify: &Arc<Notify>,
+) {
+    if let Ok(mut map) = map_lock.lock() {
+        map.remove(key);
+    }
+    notify.notify_waiters();
+}
+
+struct InFlightGuard<'a> {
+    map_lock: &'a Mutex<HashMap<String, Arc<Notify>>>,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        release_download_slot(self.map_lock, &self.key, &self.notify);
+    }
 }
 
 fn find_cached_audio(safe_id: &str) -> Option<PathBuf> {
@@ -29,6 +152,7 @@ fn find_cached_audio(safe_id: &str) -> Option<PathBuf> {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(&format!("{safe_id}."))
             && !name.ends_with(".part")
+            && !name.contains(".tmp.")
             && !name.contains("_vid_")
         {
             let p = entry.path();
@@ -286,8 +410,25 @@ async fn handle_connection(mut stream: TcpStream) {
 
     match path {
         "/api/yt/home" => {
+            let cache_key = "home".to_string();
+            let now = Instant::now();
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, now) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
             let tracks = yt_search_tracks("Top Global Hits 2026", 12, None, true).await;
-            write_json(&mut stream, "200 OK", &json!({ "tracks": tracks })).await;
+            let body = json!({ "tracks": tracks });
+            if !tracks.is_empty() {
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
+                    "200 OK",
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+            }
+            write_json(&mut stream, "200 OK", &body).await;
         }
         "/api/yt/search" => {
             let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
@@ -295,11 +436,33 @@ async fn handle_connection(mut stream: TcpStream) {
                 write_json(&mut stream, "200 OK", &json!({ "tracks": [] })).await;
                 return;
             }
+            let cache_key = format!("search:{}", q.trim().to_lowercase());
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, Instant::now()) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
             let tracks = yt_search_tracks(&format!("{q} song"), 10, None, false).await;
-            write_json(&mut stream, "200 OK", &json!({ "tracks": tracks })).await;
+            let body = json!({ "tracks": tracks });
+            if !tracks.is_empty() {
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
+                    "200 OK",
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+            }
+            write_json(&mut stream, "200 OK", &body).await;
         }
         "/api/yt/discover" => {
             let genres_raw = params.get("genres").cloned().unwrap_or_default();
+            let cache_key = format!("discover:{}", genres_raw.trim().to_lowercase());
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, Instant::now()) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
+
             let mut seen = HashSet::new();
             let mut all_tracks = Vec::new();
             let seeds: Vec<(String, String)> = genres_raw
@@ -331,8 +494,23 @@ async fn handle_connection(mut stream: TcpStream) {
                 seeds
             };
 
-            for (tag, q) in active_seeds {
-                let batch = yt_search_tracks(&q, 6, Some(&tag), true).await;
+            let mut join_set = JoinSet::new();
+            for (idx, (tag, q)) in active_seeds.into_iter().enumerate() {
+                join_set.spawn(async move {
+                    let batch = yt_search_tracks(&q, 6, Some(&tag), true).await;
+                    (idx, batch)
+                });
+            }
+
+            let mut ordered_batches: Vec<(usize, Vec<serde_json::Value>)> = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(item) = res {
+                    ordered_batches.push(item);
+                }
+            }
+            ordered_batches.sort_by_key(|(idx, _)| *idx);
+
+            for (_, batch) in ordered_batches {
                 for t in batch {
                     if let Some(id) = t.get("id").and_then(|x| x.as_str()) {
                         if seen.insert(id.to_string()) {
@@ -341,33 +519,81 @@ async fn handle_connection(mut stream: TcpStream) {
                     }
                 }
             }
-            write_json(&mut stream, "200 OK", &json!({ "tracks": all_tracks })).await;
+            let body = json!({ "tracks": all_tracks });
+            if !all_tracks.is_empty() {
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
+                    "200 OK",
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+            }
+            write_json(&mut stream, "200 OK", &body).await;
         }
         "/api/yt/related" => {
             let title = params.get("title").cloned().unwrap_or_default();
             let artist = params.get("artist").cloned().unwrap_or_default();
+            let cache_key = format!(
+                "related:{}::{}",
+                artist.trim().to_lowercase(),
+                title.trim().to_lowercase()
+            );
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, Instant::now()) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
             let q = format!("{artist} {title} mix").trim().to_string();
             let tracks = yt_search_tracks(&q, 10, None, true).await;
-            write_json(&mut stream, "200 OK", &json!({ "tracks": tracks })).await;
+            let body = json!({ "tracks": tracks });
+            if !tracks.is_empty() {
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
+                    "200 OK",
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+            }
+            write_json(&mut stream, "200 OK", &body).await;
         }
         "/api/yt/resolve" => {
             let artist = params.get("artist").cloned().unwrap_or_default();
             let title = params.get("title").cloned().unwrap_or_default();
+            let excluded_id = params.get("exclude").map(|s| sanitize_id(s)).unwrap_or_default();
+            let cache_key = format!(
+                "resolve:{}::{}::{}",
+                artist.trim().to_lowercase(),
+                title.trim().to_lowercase(),
+                excluded_id
+            );
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, Instant::now()) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
             let q = format!("{title} {artist} official audio");
             let tracks = yt_search_tracks(&q, 5, None, true).await;
-            if let Some(first) = tracks.first() {
+            if let Some(first) = tracks.iter().find(|track| {
+                track["id"].as_str().unwrap_or("").trim_start_matches("yt-") != excluded_id
+            }) {
                 let vid = first["id"].as_str().unwrap_or("").trim_start_matches("yt-");
-                write_json(
-                    &mut stream,
+                let body = json!({
+                    "videoId": vid,
+                    "streamUrl": format!("/api/yt/stream?id={vid}"),
+                    "title": first["title"],
+                    "score": 120
+                });
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
                     "200 OK",
-                    &json!({
-                        "videoId": vid,
-                        "streamUrl": format!("/api/yt/stream?id={vid}"),
-                        "title": first["title"],
-                        "score": 120
-                    }),
-                )
-                .await;
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+                write_json(&mut stream, "200 OK", &body).await;
             } else {
                 write_json(&mut stream, "404 Not Found", &json!({ "error": "Not found" })).await;
             }
@@ -375,21 +601,34 @@ async fn handle_connection(mut stream: TcpStream) {
         "/api/yt/resolve-video" => {
             let artist = params.get("artist").cloned().unwrap_or_default();
             let title = params.get("title").cloned().unwrap_or_default();
+            let cache_key = format!(
+                "resolve-video:{}::{}",
+                artist.trim().to_lowercase(),
+                title.trim().to_lowercase()
+            );
+            if let Some((status, body)) = cache_get_at(metadata_cache(), &cache_key, Instant::now()) {
+                write_json(&mut stream, status, &body).await;
+                return;
+            }
             let q = format!("{title} {artist} official video song");
             let tracks = yt_search_tracks(&q, 5, None, true).await;
             if let Some(first) = tracks.first() {
                 let vid = first["id"].as_str().unwrap_or("").trim_start_matches("yt-");
-                write_json(
-                    &mut stream,
+                let body = json!({
+                    "videoId": vid,
+                    "title": first["title"],
+                    "durationSec": first["durationSec"],
+                    "score": 120
+                });
+                cache_put_at(
+                    metadata_cache(),
+                    cache_key,
                     "200 OK",
-                    &json!({
-                        "videoId": vid,
-                        "title": first["title"],
-                        "durationSec": first["durationSec"],
-                        "score": 120
-                    }),
-                )
-                .await;
+                    body.clone(),
+                    Instant::now(),
+                    METADATA_CACHE_TTL,
+                );
+                write_json(&mut stream, "200 OK", &body).await;
             } else {
                 write_json(&mut stream, "404 Not Found", &json!({ "error": "No video found" })).await;
             }
@@ -504,15 +743,28 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
         return true;
     }
     let key = out_path.to_string_lossy().to_string();
-    {
-        let Ok(mut set) = in_flight_set().lock() else {
-            return false;
-        };
-        if set.contains(&key) {
-            return false;
+    let map_lock = in_flight_map();
+    let Some(slot) = acquire_download_slot(map_lock, &key) else {
+        return false;
+    };
+
+    let notify = match slot {
+        CoalesceSlot::Follower(notified) => {
+            if out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                return true;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(60), notified).await;
+            return out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
         }
-        set.insert(key.clone());
-    }
+        CoalesceSlot::Leader(notify) => notify,
+    };
+
+    let guard = InFlightGuard {
+        map_lock,
+        key,
+        notify,
+    };
+
     let part_path = out_path.with_extension("part");
     let _ = tokio::fs::remove_file(&part_path).await;
 
@@ -550,9 +802,7 @@ async fn download_to_disk(safe_id: &str, format: &str, out_path: &PathBuf) -> bo
             false
         }
     };
-    if let Ok(mut set) = in_flight_set().lock() {
-        set.remove(&key);
-    }
+    drop(guard);
     res
 }
 
@@ -565,7 +815,8 @@ async fn prune_cache_if_needed() {
     let mut total_bytes: u64 = 0;
     for entry in entries.by_ref().flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("part") {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") || name.contains(".tmp.") {
             continue;
         }
         if let Ok(meta) = p.metadata() {
@@ -738,6 +989,9 @@ async fn stream_fast_start_video(stream: &mut TcpStream, safe_id: &str, format: 
 }
 
 pub async fn start_media_server() -> u16 {
+    let dir = cache_dir();
+    cleanup_stale_part_files_in(&dir);
+
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("Failed to bind local media server");
@@ -750,4 +1004,80 @@ pub async fn start_media_server() -> u16 {
         }
     });
     port
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_cache_hits_expires_and_respects_bounds() {
+        let cache = RwLock::new(HashMap::new());
+        let t0 = Instant::now();
+        cache_put_at(
+            &cache,
+            "search:test".to_string(),
+            "200 OK",
+            json!({ "tracks": [1, 2, 3] }),
+            t0,
+            Duration::from_secs(300),
+        );
+
+        let hit = cache_get_at(&cache, "search:test", t0 + Duration::from_secs(60));
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, "200 OK");
+
+        let expired = cache_get_at(&cache, "search:test", t0 + Duration::from_secs(301));
+        assert!(expired.is_none());
+    }
+
+    #[test]
+    fn cleanup_stale_part_files_removes_only_incomplete_files() {
+        let unique_dir = std::env::temp_dir().join(format!(
+            "layam-part-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&unique_dir).unwrap();
+        let part_file = unique_dir.join("abc123.part");
+        let tmp_file = unique_dir.join("abc123.tmp.mp4");
+        let valid_file = unique_dir.join("abc123.webm");
+        std::fs::write(&part_file, b"partial").unwrap();
+        std::fs::write(&tmp_file, b"temp").unwrap();
+        std::fs::write(&valid_file, b"complete").unwrap();
+
+        let removed = cleanup_stale_part_files_in(&unique_dir);
+        assert_eq!(removed, 2);
+        assert!(!part_file.exists());
+        assert!(!tmp_file.exists());
+        assert!(valid_file.exists());
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[tokio::test]
+    async fn download_coalescer_wakes_followers_without_deadlock() {
+        let map = Mutex::new(HashMap::new());
+        let leader = acquire_download_slot(&map, "track-xyz").expect("leader slot");
+        let leader_notify = match leader {
+            CoalesceSlot::Leader(n) => n,
+            CoalesceSlot::Follower(_) => panic!("expected leader"),
+        };
+
+        let follower = acquire_download_slot(&map, "track-xyz").expect("follower slot");
+        let follower_notified = match follower {
+            CoalesceSlot::Follower(n) => n,
+            CoalesceSlot::Leader(_) => panic!("expected follower"),
+        };
+
+        // Release BEFORE awaiting to prove pre-registered waiter never misses wakeup
+        release_download_slot(&map, "track-xyz", &leader_notify);
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), follower_notified).await;
+        assert!(waited.is_ok(), "follower must wake immediately");
+        assert!(map.lock().unwrap().is_empty());
+    }
 }

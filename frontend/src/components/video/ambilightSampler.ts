@@ -71,3 +71,22 @@ export function extractEdgeColorsFromRgba(
 
   return [top, right, bottom, left];
 }
+
+/**
+ * Computes the maximum absolute per-channel RGB difference across all four
+ * perimeter colors in two EdgePalettes (0..255).
+ */
+export function maxColorChannelDelta(a: EdgePalette, b: EdgePalette): number {
+  let maxDelta = 0;
+  for (let i = 0; i < 4; i++) {
+    const [r1, g1, b1] = hexToRgb(a[i]);
+    const [r2, g2, b2] = hexToRgb(b[i]);
+    maxDelta = Math.max(
+      maxDelta,
+      Math.abs(r1 - r2),
+      Math.abs(g1 - g2),
+      Math.abs(b1 - b2)
+    );
+  }
+  return maxDelta;
+}

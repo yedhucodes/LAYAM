@@ -5,7 +5,7 @@ pub mod media_server;
 pub mod spotify;
 pub mod youtube;
 
-use audio::engine::AudioEngine;
+use audio::engine::{list_output_devices, AudioEngine, AudioOutputDeviceInfo};
 use discord_rpc::{DiscordPresencePayload, DiscordRpcManager};
 use library::ScannedTrack;
 use std::sync::Mutex;
@@ -24,14 +24,28 @@ fn play_track(
     source: String,
     uri: String,
     wasapi_exclusive: bool,
-) -> Result<(), String> {
+    device_id: Option<String>,
+) -> Result<u64, String> {
     if source == "local" {
         let engine = state.audio.lock().map_err(|e| e.to_string())?;
         engine
-            .play_file(app, uri, wasapi_exclusive)
+            .play_file(app, uri, wasapi_exclusive, device_id)
             .map_err(|e| e.to_string())?;
+        return Ok(engine.current_generation());
     }
+    Ok(0)
+}
+
+#[tauri::command]
+fn stop_track(state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state.audio.lock().map_err(|e| e.to_string())?;
+    engine.stop();
     Ok(())
+}
+
+#[tauri::command]
+fn list_audio_devices() -> Result<Vec<AudioOutputDeviceInfo>, String> {
+    Ok(list_output_devices())
 }
 
 #[tauri::command]
@@ -116,8 +130,6 @@ fn get_local_stream_base(state: State<'_, AppState>) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cache_dir = std::env::temp_dir().join("glarva-audio-cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
     let media_port = tauri::async_runtime::block_on(media_server::start_media_server());
 
     tauri::Builder::default()
@@ -130,6 +142,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             play_track,
+            stop_track,
+            list_audio_devices,
             set_paused,
             set_volume,
             seek_track,

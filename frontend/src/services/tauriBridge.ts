@@ -2,7 +2,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Track } from "../types/music";
+import { AudioDevice, Track } from "../types/music";
+
+export interface AudioDiagnostics {
+  generationId: number;
+  openMs: number;
+  decoderMs: number;
+  deviceMs: number;
+  firstFrameMs: number;
+  ringReadyMs: number;
+  firstNonSilentCbMs: number;
+  underruns: number;
+  overruns: number;
+  inputRateHz: number;
+  outputRateHz: number;
+  outputChannels: number;
+  actualMode: string;
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -10,7 +26,16 @@ export function isTauriRuntime(): boolean {
 
 let cachedApiBase: string | null = null;
 export async function getApiBase(): Promise<string> {
-  if (!isTauriRuntime()) return "";
+  if (!isTauriRuntime()) {
+    const url = String(import.meta.env.VITE_MEDIA_API_URL || "").trim().replace(/\/+$/, "");
+    if (!url && !import.meta.env.DEV) {
+      throw new Error("Online playback is unavailable: the media service is not configured.");
+    }
+    if (url && !url.startsWith("https://") && !import.meta.env.DEV) {
+      throw new Error("The media service must use HTTPS.");
+    }
+    return url;
+  }
   if (cachedApiBase !== null) return cachedApiBase;
   try {
     cachedApiBase = await invoke<string>("get_local_stream_base");
@@ -41,13 +66,28 @@ export async function nativePickFolder(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function nativePlayTrack(track: Track, wasapiExclusive: boolean): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke("play_track", {
+export async function nativePlayTrack(
+  track: Track,
+  wasapiExclusive: boolean,
+  deviceId?: string
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("play_track", {
     source: track.source,
     uri: track.sourceUri,
     wasapiExclusive,
+    deviceId: deviceId ?? null,
   });
+}
+
+export async function nativeStopTrack(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("stop_track");
+}
+
+export async function nativeListAudioDevices(): Promise<AudioDevice[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AudioDevice[]>("list_audio_devices");
 }
 
 export async function nativeTogglePause(paused: boolean): Promise<void> {
@@ -62,7 +102,7 @@ export async function nativeSetVolume(volume: number): Promise<void> {
 
 export async function nativeSeek(positionSec: number): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("seek_track", { positionSec }).catch(() => {});
+  await invoke("seek_track", { positionSec });
 }
 
 export async function nativeSetEq(enabled: boolean, gainsDb: number[]): Promise<void> {
@@ -90,5 +130,25 @@ export async function subscribeAudioEvents(
   return () => {
     unlistenTick();
     unlistenFft();
+  };
+}
+
+export async function subscribeAudioEnded(cb: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisten: UnlistenFn = await listen("audio:ended", () => cb());
+  return () => {
+    unlisten();
+  };
+}
+
+export async function subscribeAudioDiagnostics(
+  cb: (diagnostics: AudioDiagnostics) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisten: UnlistenFn = await listen<AudioDiagnostics>("audio:diagnostics", (e) =>
+    cb(e.payload)
+  );
+  return () => {
+    unlisten();
   };
 }

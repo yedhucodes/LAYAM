@@ -136,7 +136,7 @@ service cloud.firestore {
     function isValidPreferences(data) {
       return hasOnlyAllowedFields(data, [
           'selectedGenres', 'theme', 'audioQuality', 'crossfadeSeconds',
-          'autoplay', 'normalizeVolume', 'updatedAt'
+          'autoplayEnabled', 'normalizeVolume', 'updatedAt'
         ]) &&
         hasRequiredFields(data, ['updatedAt']) &&
         (!('selectedGenres' in data) ||
@@ -147,7 +147,7 @@ service cloud.firestore {
           (data.audioQuality is string && data.audioQuality.size() <= 32)) &&
         (!('crossfadeSeconds' in data) ||
           (data.crossfadeSeconds is int && data.crossfadeSeconds >= 0 && data.crossfadeSeconds <= 30)) &&
-        (!('autoplay' in data) || data.autoplay is bool) &&
+        (!('autoplayEnabled' in data) || data.autoplayEnabled is bool) &&
         (!('normalizeVolume' in data) || data.normalizeVolume is bool) &&
         isValidTimestampOrInt(data.updatedAt);
     }
@@ -198,6 +198,11 @@ service cloud.firestore {
         areImmutableFieldsUnchanged(['createdAt']);
       allow delete: if isOwner(userId);
 
+      match /sync/{docId} {
+        allow read: if isOwner(userId);
+        allow write: if false; // Revision checks are enforced by the API transaction.
+      }
+
       // User preferences subcollection (owner-only)
       match /preferences/{docId} {
         allow read: if isOwner(userId);
@@ -220,7 +225,7 @@ service cloud.firestore {
     // Feedback collection (authenticated or validated anonymous create; no client read/update/delete)
     match /feedback/{feedbackId} {
       allow read: if false;
-      allow create: if isValidFeedback(request.resource.data);
+      allow create: if false; // Feedback goes through the rate-limited HTTPS API.
       allow update, delete: if false;
     }
 

@@ -1,6 +1,8 @@
 import { AnimatePresence, motion, useMotionValue, useSpring } from "motion/react";
-import { ArrowLeft, Disc3, Film, Heart, Pause, Play, Radio, Sparkles } from "lucide-react";
+import { ArrowLeft, Disc3, Film, Heart, Pause, Play, Radio } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { getLiveBassEnergy } from "../../services/webAudioDsp";
+import { getLargeCoverArtUrl } from "../../services/coverArt";
 import { usePlayerStore } from "../../store/playerStore";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
 
@@ -8,7 +10,6 @@ export function ImmersiveVisualizer() {
   const {
     currentTrack,
     isPlaying,
-    fftBins,
     lyrics,
     positionSec,
     wasapiExclusive,
@@ -26,7 +27,8 @@ export function ImmersiveVisualizer() {
 
   const hasSyncedLyrics =
     lyrics.length > 1 ||
-    (lyrics.length === 1 && !lyrics[0].text.toLowerCase().includes("no synced lyrics"));
+    (lyrics.length === 1 &&
+      !/^(?:loading synced lyrics|no synced lyrics)/i.test(lyrics[0].text));
 
   const upNextItems = (
     recommendedTracks.length > 0
@@ -39,7 +41,6 @@ export function ImmersiveVisualizer() {
   const auraRef = useRef<HTMLDivElement | null>(null);
   const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
-  const targetBinsRef = useRef<number[]>(fftBins);
   const isPlayingRef = useRef(isPlaying);
   const [glare, setGlare] = useState({ x: 50, y: 50, active: false });
   const rawTiltX = useMotionValue(0);
@@ -47,7 +48,6 @@ export function ImmersiveVisualizer() {
   const tiltX = useSpring(rawTiltX, { stiffness: 220, damping: 24 });
   const tiltY = useSpring(rawTiltY, { stiffness: 220, damping: 24 });
 
-  targetBinsRef.current = fftBins;
   isPlayingRef.current = isPlaying;
 
   const activeLyricIdx = lyrics.reduce(
@@ -61,24 +61,26 @@ export function ImmersiveVisualizer() {
     const activeEl = activeLyricRef.current;
     if (!container || !activeEl) return;
     const targetTop =
-      activeEl.offsetTop -
-      container.clientHeight / 2 +
-      activeEl.clientHeight / 2;
+      activeEl.offsetTop - (container.clientHeight - activeEl.offsetHeight) / 2;
     container.scrollTo({
-      top: Math.max(0, targetTop),
+      top: Math.max(0, Math.min(targetTop, container.scrollHeight - container.clientHeight)),
       behavior: "smooth",
     });
   }, [activeLyricIdx, lyrics.length]);
 
-  // Breathing album aura synced to bass energy (spectrum moved to top of music player bar)
+  // Breathing album aura synced directly to live Web Audio DSP bass energy
   useEffect(() => {
     let raf = 0;
-    const drawAura = () => {
-      const playing = isPlayingRef.current;
-      const bins = targetBinsRef.current;
-      const bass =
-        (bins.slice(0, 6).reduce((a, b) => a + b, 0) / 6) || 0.2;
-      if (auraRef.current) {
+    const drawAura = (now: number) => {
+      if (!document.hidden && auraRef.current) {
+        const playing = isPlayingRef.current;
+        const liveBass = playing ? getLiveBassEnergy() : 0;
+        const bass =
+          liveBass > 0
+            ? liveBass
+            : playing
+            ? 0.22 + Math.sin(now * 0.003) * 0.06
+            : 0.12;
         const scale = playing ? 1 + bass * 0.14 : 0.96;
         auraRef.current.style.transform = `scale(${scale.toFixed(3)})`;
         auraRef.current.style.opacity = playing
@@ -91,12 +93,14 @@ export function ImmersiveVisualizer() {
     return () => cancelAnimationFrame(raf);
   }, []);
 
+  const hasTrack = currentTrack.id !== "empty-idle" && Boolean(currentTrack.sourceUri);
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -10 }}
-      transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
       className="h-full flex flex-col justify-between pb-8"
     >
       <div className="flex items-center justify-between">
@@ -124,15 +128,11 @@ export function ImmersiveVisualizer() {
             <Film className="h-3.5 w-3.5 text-cyan-300" />
             Switch to Video
           </LiquidGlassButton>
-          <span className="inline-flex items-center gap-1.5 text-xs text-cyan-300/85 bg-cyan-400/10 border border-cyan-400/20 px-3 py-1 rounded-full">
-            <Sparkles className="h-3.5 w-3.5" />
-            60fps Liquid Canvas
-          </span>
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-10 items-center my-auto py-4">
-        {/* Left: Breathing Aura + Crossfading Glass Album Art + 60fps Canvas Spectrum */}
+        {/* Left: Breathing aura and album art */}
         <div className="flex flex-col items-center gap-6">
           <div className="relative flex items-center justify-center">
             <div
@@ -207,12 +207,20 @@ export function ImmersiveVisualizer() {
                 <motion.img
                   key={currentTrack.id}
                   layoutId="active-cover-art"
-                  src={currentTrack.coverUrl}
+                  src={getLargeCoverArtUrl(currentTrack.coverUrl)}
+                  onError={(event) => {
+                    if (
+                      getLargeCoverArtUrl(currentTrack.coverUrl) !== currentTrack.coverUrl &&
+                      event.currentTarget.src !== currentTrack.coverUrl
+                    ) {
+                      event.currentTarget.src = currentTrack.coverUrl;
+                    }
+                  }}
                   alt={currentTrack.album}
                   initial={{ opacity: 0, scale: 0.94, filter: "blur(6px)" }}
                   animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
                   exit={{ opacity: 0, scale: 1.04, filter: "blur(6px)" }}
-                  transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+                  transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
                   className="relative z-[1] w-full h-full object-cover rounded-[1.45rem]"
                 />
               </AnimatePresence>
@@ -224,14 +232,41 @@ export function ImmersiveVisualizer() {
             <LiquidGlassButton
               variant="primary"
               onClick={togglePlay}
-              className="!px-4 !py-1.5 !text-xs"
+              disabled={!hasTrack}
+              className="!px-4 !py-1.5 !text-xs min-h-[40px]"
             >
-              {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              {isPlaying ? "Pause" : "Play"}
+              <AnimatePresence mode="wait" initial={false}>
+                {isPlaying && hasTrack ? (
+                  <motion.span
+                    key="pause"
+                    initial={{ scale: 0.7, rotate: -25, opacity: 0 }}
+                    animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                    exit={{ scale: 0.7, rotate: 25, opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    Pause
+                  </motion.span>
+                ) : (
+                  <motion.span
+                    key="play"
+                    initial={{ scale: 0.7, rotate: 25, opacity: 0 }}
+                    animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                    exit={{ scale: 0.7, rotate: -25, opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Play
+                  </motion.span>
+                )}
+              </AnimatePresence>
             </LiquidGlassButton>
             <LiquidGlassButton
               variant="pill"
               active={currentTrack.liked}
+              disabled={!hasTrack}
               onClick={() => toggleLike(currentTrack.id)}
               className="!px-3.5 !py-1.5 !text-xs"
             >
@@ -275,18 +310,12 @@ export function ImmersiveVisualizer() {
           {hasSyncedLyrics ? (
             <div
               ref={lyricsContainerRef}
-              style={{
-                maskImage:
-                  "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)",
-                WebkitMaskImage:
-                  "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)",
-              }}
-              className="relative liquid-glass rounded-3xl px-6 py-14 space-y-5 h-72 overflow-y-auto glass-scroll"
+              className="relative liquid-glass rounded-3xl px-6 pt-28 pb-32 space-y-5 h-72 overflow-y-auto glass-scroll"
             >
               {lyrics.map((line, idx) => {
                 const isCurrent = idx === activeLyricIdx;
                 const distance = Math.abs(idx - activeLyricIdx);
-                const [c1, c2] = extractedPalette;
+                const [c1] = extractedPalette;
                 return (
                   <motion.button
                     key={`${line.timeSec}-${idx}`}
@@ -294,24 +323,21 @@ export function ImmersiveVisualizer() {
                     type="button"
                     onClick={() => seek(line.timeSec)}
                     animate={{
-                      opacity: isCurrent ? 1 : Math.max(0.2, 0.58 - distance * 0.14),
+                      opacity: isCurrent ? 1 : Math.max(0.55, 0.78 - distance * 0.08),
                       scale: isCurrent ? 1.04 : 0.97,
                       x: isCurrent ? 6 : 0,
                     }}
                     whileHover={{ opacity: 0.95, scale: 1.02 }}
                     transition={{ type: "spring", stiffness: 280, damping: 24 }}
                     style={{
-                      filter: isCurrent
-                        ? "blur(0px)"
-                        : `blur(${Math.min(distance * 0.75, 2.5)}px)`,
                       textShadow: isCurrent
-                        ? `0 0 18px ${c1}dd, 0 0 38px ${c2}99, 0 2px 10px rgba(0,0,0,0.6)`
+                        ? `0 0 12px ${c1}88, 0 1px 4px rgba(0,0,0,0.4)`
                         : "none",
                     }}
-                    className={`block w-full text-left leading-snug origin-left cursor-pointer transition-[color,filter] duration-300 ${
+                    className={`block w-full text-left leading-snug origin-left cursor-pointer transition-colors duration-300 ${
                       isCurrent
                         ? "text-2xl sm:text-[26px] font-extrabold text-white tracking-tight"
-                        : "text-lg sm:text-xl font-semibold text-white/60 hover:text-white/90"
+                        : "text-lg sm:text-xl font-semibold text-white/75 hover:text-white"
                     }`}
                   >
                     {line.text}
@@ -351,12 +377,20 @@ export function ImmersiveVisualizer() {
                   </p>
                 ) : (
                   <div className="space-y-1.5">
-                    {upNextItems.map((item) => (
-                      <button
+                    {upNextItems.map((item, idx) => (
+                      <motion.button
                         key={item.id}
                         type="button"
+                        initial={{ opacity: 0, x: -8 }}
+                        animate={{ opacity: 1, x: 0 }}
+                        transition={{
+                          duration: 0.22,
+                          delay: Math.min(idx * 0.025, 0.2),
+                          ease: [0.22, 1, 0.36, 1],
+                        }}
+                        whileTap={{ scaleX: 1.02, scaleY: 0.96 }}
                         onClick={() => playTrack(item)}
-                        className="w-full flex items-center gap-3 p-2 rounded-2xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.06] text-left transition cursor-pointer"
+                        className="glass-interactive w-full flex items-center gap-3 p-2 rounded-2xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.06] text-left cursor-pointer"
                       >
                         <img
                           src={item.coverUrl}
@@ -372,7 +406,7 @@ export function ImmersiveVisualizer() {
                           </p>
                         </div>
                         <Play className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
-                      </button>
+                      </motion.button>
                     ))}
                   </div>
                 )}

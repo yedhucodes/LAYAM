@@ -17,7 +17,10 @@ export type ShortcutAction =
   | { type: "toggle_pip"; hud: string }
   | { type: "toggle_ambilight"; hud: string }
   | { type: "set_speed"; rate: number; hud: string }
-  | { type: "toggle_help"; hud: string };
+  | { type: "toggle_help"; hud: string }
+  | { type: "next_track"; hud: string }
+  | { type: "prev_track"; hud: string }
+  | { type: "escape"; hud: string };
 
 export const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
@@ -40,6 +43,21 @@ export function resolveYouTubeShortcut(
   }
   if (lower === "l") {
     return { type: "seek_to", time: clampTime(ctx.currentTime + 10), hud: "+10s" };
+  }
+  if (key === "Escape") {
+    return { type: "escape", hud: "Close" };
+  }
+  if (shiftKey && key === "ArrowLeft") {
+    return { type: "prev_track", hud: "Previous Track" };
+  }
+  if (shiftKey && key === "ArrowRight") {
+    return { type: "next_track", hud: "Next Track" };
+  }
+  if (lower === "p") {
+    return { type: "prev_track", hud: "Previous Track" };
+  }
+  if (lower === "n") {
+    return { type: "next_track", hud: "Next Track" };
   }
   if (key === "ArrowLeft") {
     return { type: "seek_to", time: clampTime(ctx.currentTime - 5), hud: "-5s" };
@@ -117,9 +135,6 @@ export function resolveYouTubeShortcut(
       time: clampTime(ctx.currentTime + 1 / 30),
       hud: "+1 Frame",
     };
-  }
-  if (key === "?") {
-    return { type: "toggle_help", hud: "Shortcuts" };
   }
 
   return null;

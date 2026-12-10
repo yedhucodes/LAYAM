@@ -34,9 +34,83 @@ function resolveYtDlpBin(): string {
 const AUDIO_CACHE_DIR = path.join(os.tmpdir(), "glarva-audio-cache");
 const CACHE_MAX_BYTES = 500 * 1024 * 1024;
 const CACHE_TARGET_BYTES = 350 * 1024 * 1024;
+const ENDPOINT_CACHE_TTL_MS = 5 * 60 * 1000;
+const ENDPOINT_CACHE_MAX_ENTRIES = 200;
+
+const audioFileIndex = new Map<string, string>();
+let audioFileIndexInitialized = false;
+
+const endpointJsonCache = new Map<string, { json: string; expiresAt: number }>();
+
+function getEndpointCache(key: string): string | null {
+  const entry = endpointJsonCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    endpointJsonCache.delete(key);
+    return null;
+  }
+  endpointJsonCache.delete(key);
+  endpointJsonCache.set(key, entry);
+  return entry.json;
+}
+
+function setEndpointCache(key: string, payload: unknown): string {
+  const json = JSON.stringify(payload);
+  if (endpointJsonCache.size >= ENDPOINT_CACHE_MAX_ENTRIES) {
+    const now = Date.now();
+    for (const [k, v] of endpointJsonCache) {
+      if (v.expiresAt <= now) endpointJsonCache.delete(k);
+    }
+    while (endpointJsonCache.size >= ENDPOINT_CACHE_MAX_ENTRIES) {
+      const oldest = endpointJsonCache.keys().next().value;
+      if (!oldest) break;
+      endpointJsonCache.delete(oldest);
+    }
+  }
+  endpointJsonCache.set(key, {
+    json,
+    expiresAt: Date.now() + ENDPOINT_CACHE_TTL_MS,
+  });
+  return json;
+}
 
 function ensureCacheDir(): void {
   fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
+}
+
+function rebuildAudioFileIndex(): void {
+  audioFileIndex.clear();
+  try {
+    ensureCacheDir();
+    for (const name of fs.readdirSync(AUDIO_CACHE_DIR)) {
+      if (name.endsWith(".part") || name.includes(".tmp.") || name.includes("_vid_")) {
+        continue;
+      }
+      const dotIdx = name.indexOf(".");
+      if (dotIdx <= 0) continue;
+      const safeId = name.slice(0, dotIdx);
+      const full = path.join(AUDIO_CACHE_DIR, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.size > 0) {
+          audioFileIndex.set(safeId, full);
+        }
+      } catch {
+        // Ignore transient stat failures
+      }
+    }
+  } catch {
+    // Best-effort index build
+  }
+  audioFileIndexInitialized = true;
+}
+
+function safeRmSync(target: string): void {
+  try {
+    fs.rmSync(target, { force: true });
+  } catch {
+    // Ignore transient Windows EPERM file locks
+  }
 }
 
 function cleanupStalePartFiles(): void {
@@ -44,18 +118,19 @@ function cleanupStalePartFiles(): void {
     ensureCacheDir();
     for (const name of fs.readdirSync(AUDIO_CACHE_DIR)) {
       if (name.endsWith(".part") || name.includes(".tmp.")) {
-        fs.rmSync(path.join(AUDIO_CACHE_DIR, name), { force: true });
+        safeRmSync(path.join(AUDIO_CACHE_DIR, name));
       }
     }
   } catch {
     // Best-effort cleanup
   }
+  rebuildAudioFileIndex();
 }
 
 function pruneCacheIfNeeded(): void {
   try {
     if (!fs.existsSync(AUDIO_CACHE_DIR)) return;
-    const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
+    const files: Array<{ path: string; name: string; size: number; mtimeMs: number }> = [];
     let totalBytes = 0;
     for (const name of fs.readdirSync(AUDIO_CACHE_DIR)) {
       if (name.endsWith(".part") || name.includes(".tmp.")) continue;
@@ -63,15 +138,26 @@ function pruneCacheIfNeeded(): void {
       const st = fs.statSync(full);
       if (st.isFile()) {
         totalBytes += st.size;
-        files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+        files.push({ path: full, name, size: st.size, mtimeMs: st.mtimeMs });
       }
     }
     if (files.length <= 24 && totalBytes <= CACHE_MAX_BYTES) return;
     files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    let remaining = files.length;
     for (const f of files) {
-      if (totalBytes <= CACHE_TARGET_BYTES && files.length <= 24) break;
+      if (totalBytes <= CACHE_TARGET_BYTES && remaining <= 24) break;
       fs.rmSync(f.path, { force: true });
       totalBytes -= f.size;
+      remaining -= 1;
+      if (!f.name.includes("_vid_")) {
+        const dotIdx = f.name.indexOf(".");
+        if (dotIdx > 0) {
+          const id = f.name.slice(0, dotIdx);
+          if (audioFileIndex.get(id) === f.path) {
+            audioFileIndex.delete(id);
+          }
+        }
+      }
     }
   } catch {
     // Best-effort LRU prune
@@ -135,6 +221,10 @@ async function getDirectAudioUrl(
         audioFormats[0];
 
       if (best?.url) {
+        if (audioUrlCache.size >= 200) {
+          const oldestKey = audioUrlCache.keys().next().value;
+          if (oldestKey) audioUrlCache.delete(oldestKey);
+        }
         const entry = {
           url: best.url,
           mimeType: best.mime_type?.split(";")[0] || "audio/mp4",
@@ -163,22 +253,36 @@ function mimeFromExt(filePath: string): string {
 }
 
 function findCachedAudioFile(safeId: string): string | null {
-  if (!fs.existsSync(AUDIO_CACHE_DIR)) return null;
-  const match = fs
-    .readdirSync(AUDIO_CACHE_DIR)
-    .find((f) => f.startsWith(`${safeId}.`) && !f.endsWith(".part") && !f.includes("_vid_"));
-  if (!match) return null;
-  const full = path.join(AUDIO_CACHE_DIR, match);
-  return fs.statSync(full).size > 0 ? full : null;
+  if (!safeId) return null;
+  if (!audioFileIndexInitialized) {
+    rebuildAudioFileIndex();
+  }
+  const indexed = audioFileIndex.get(safeId);
+  if (!indexed) return null;
+  const baseName = path.basename(indexed);
+  if (baseName.endsWith(".part") || baseName.includes(".tmp.") || baseName.includes("_vid_")) {
+    audioFileIndex.delete(safeId);
+    return null;
+  }
+  try {
+    if (fs.existsSync(indexed) && fs.statSync(indexed).size > 0) {
+      return indexed;
+    }
+  } catch {
+    // Stat failed; evict stale index entry
+  }
+  audioFileIndex.delete(safeId);
+  return null;
 }
 
 /**
  * Downloads the full track into the temporary disk cache using `yt-dlp`
- * preserving its real container/MIME type so seeking works reliably.
+ * via a `.part` staging file and atomic rename so seeking works reliably.
  */
 async function downloadToCache(videoId: string): Promise<string | null> {
   ensureCacheDir();
   const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!safeId) return null;
   const existingFile = findCachedAudioFile(safeId);
   if (existingFile) return existingFile;
 
@@ -186,9 +290,26 @@ async function downloadToCache(videoId: string): Promise<string | null> {
   if (existing) return existing;
 
   const task = (async () => {
+    const cleanupIdParts = () => {
+      try {
+        for (const f of fs.readdirSync(AUDIO_CACHE_DIR)) {
+          if (
+            f.startsWith(`${safeId}.`) &&
+            (f.endsWith(".part") || f.includes(".tmp.")) &&
+            !f.includes("_vid_")
+          ) {
+            fs.rmSync(path.join(AUDIO_CACHE_DIR, f), { force: true });
+          }
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+    };
+
     try {
+      cleanupIdParts();
       const bin = resolveYtDlpBin();
-      const tmpTemplate = path.join(AUDIO_CACHE_DIR, `${safeId}.%(ext)s`);
+      const partTemplate = path.join(AUDIO_CACHE_DIR, `${safeId}.%(ext)s.part`);
       await execFileAsync(
         bin,
         [
@@ -201,14 +322,47 @@ async function downloadToCache(videoId: string): Promise<string | null> {
           "--no-playlist",
           "--no-part",
           "-o",
-          tmpTemplate,
+          partTemplate,
           `https://www.youtube.com/watch?v=${safeId}`,
         ],
         { timeout: 60000 }
       );
 
-      return findCachedAudioFile(safeId);
+      const entries = fs.readdirSync(AUDIO_CACHE_DIR);
+      const partName = entries.find(
+        (f) => f.startsWith(`${safeId}.`) && f.endsWith(".part") && !f.includes("_vid_")
+      );
+      if (partName) {
+        const partFull = path.join(AUDIO_CACHE_DIR, partName);
+        if (fs.existsSync(partFull) && fs.statSync(partFull).size > 0) {
+          const finalFull = partFull.slice(0, -".part".length);
+          fs.renameSync(partFull, finalFull);
+          audioFileIndex.set(safeId, finalFull);
+          pruneCacheIfNeeded();
+          return finalFull;
+        }
+        fs.rmSync(partFull, { force: true });
+      }
+
+      const directMatch = entries.find(
+        (f) =>
+          f.startsWith(`${safeId}.`) &&
+          !f.endsWith(".part") &&
+          !f.includes(".tmp.") &&
+          !f.includes("_vid_")
+      );
+      if (directMatch) {
+        const directFull = path.join(AUDIO_CACHE_DIR, directMatch);
+        if (fs.existsSync(directFull) && fs.statSync(directFull).size > 0) {
+          audioFileIndex.set(safeId, directFull);
+          pruneCacheIfNeeded();
+          return directFull;
+        }
+      }
+
+      return null;
     } catch (err) {
+      cleanupIdParts();
       console.error("[glarva-cache] yt-dlp download error:", err);
       return null;
     } finally {
@@ -377,7 +531,7 @@ async function streamFastStartVideo(
         });
       }
       let rClosed = false;
-      rReq.on("close", () => {
+      rRes.on("close", () => {
         rClosed = true;
       });
       let offset = start;
@@ -388,8 +542,9 @@ async function streamFastStartVideo(
           headers: { "User-Agent": pair.ua, Range: `bytes=${offset}-${end}` },
         }).catch(() => null);
         if (!up || (!up.ok && up.status !== 206)) break;
-        const buf = Buffer.from(await up.arrayBuffer());
-        if (buf.length === 0) break;
+        const ab = await up.arrayBuffer().catch(() => null);
+        if (!ab || ab.byteLength === 0) break;
+        const buf = Buffer.from(ab);
         if (!rRes.write(buf)) {
           await new Promise<void>((r) => rRes.once("drain", r));
         }
@@ -432,7 +587,7 @@ async function streamFastStartVideo(
         // Ignore
       }
     };
-    req.on("close", cleanup);
+    res.on("close", cleanup);
     ffProc.on("close", cleanup);
     ffProc.on("error", () => {
       cleanup();
@@ -491,7 +646,7 @@ async function streamFastStartVideo(
     }
   };
 
-  req.on("close", cleanup);
+  res.on("close", cleanup);
   ytProc.stdout.pipe(ffProc.stdin);
   ffProc.stdin.on("error", () => {
     // Ignore EPIPE when client closes early
@@ -536,7 +691,7 @@ async function downloadVideoToCache(
 
   const task = (async () => {
     try {
-      fs.rmSync(partPath, { force: true });
+      safeRmSync(partPath);
       const bin = resolveYtDlpBin();
       const ffDir = resolveFfmpegDir();
       const needsMux = maxHeight > 720 && Boolean(ffDir);
@@ -564,7 +719,7 @@ async function downloadVideoToCache(
       }
       return null;
     } catch (err) {
-      fs.rmSync(partPath, { force: true });
+      safeRmSync(partPath);
       console.error("[glarva-video] yt-dlp download error:", err);
       return null;
     } finally {
@@ -589,9 +744,24 @@ function ytAudioResolverPlugin(): Plugin {
           const artist = url.searchParams.get("artist") || "";
           const title = url.searchParams.get("title") || "";
           const targetDuration = Number(url.searchParams.get("duration") || "0");
-          const reqQuality = Math.min(Number(url.searchParams.get("quality") || "720") || 720, 1080);
+          const excludeId = (url.searchParams.get("exclude") || "").replace(/[^a-zA-Z0-9_-]/g, "");
           const primaryArtist = artist.split(",")[0]?.trim() || "";
-          const query = `${title} ${primaryArtist}`.trim();
+          const cleanTitle = cleanTrackTitle(title) || title.trim();
+          const query = `${cleanTitle} ${primaryArtist}`.trim();
+          const resolveKey = `resolve:${cleanTitle.toLowerCase()}::${primaryArtist.toLowerCase()}::${Math.round(targetDuration)}::${excludeId}`;
+
+          res.setHeader("Content-Type", "application/json");
+          const cachedJson = getEndpointCache(resolveKey);
+          if (cachedJson) {
+            try {
+              const parsed = JSON.parse(cachedJson) as { videoId?: string };
+              if (parsed.videoId) void downloadToCache(parsed.videoId);
+            } catch {
+              // Ignore parse failure
+            }
+            res.end(cachedJson);
+            return;
+          }
 
           const yt = await getInnertube();
 
@@ -655,11 +825,16 @@ function ytAudioResolverPlugin(): Plugin {
               );
           }
 
-          let best = candidates[0];
+          let best: (typeof candidates)[number] | undefined;
           let bestScore = -9999;
-          const lowerTitle = title.toLowerCase();
+          const lowerTitle = cleanTitle.toLowerCase();
+          const titleWords = lowerTitle.split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 3);
 
           for (const c of candidates.slice(0, 8)) {
+            if (c.id === excludeId) continue;
+            const candidateTitle = c.title.toLowerCase();
+            const matchingWords = titleWords.filter((word) => candidateTitle.includes(word)).length;
+            if (titleWords.length > 0 && matchingWords < Math.ceil(titleWords.length / 2)) continue;
             let score = c.isMusicSong ? 120 : 100;
             if (targetDuration > 0 && c.durationSec > 0) {
               score -= Math.min(60, Math.abs(c.durationSec - targetDuration) * 2);
@@ -670,7 +845,7 @@ function ytAudioResolverPlugin(): Plugin {
               score += 25;
             }
             if (lt.includes(lowerTitle)) score += 15;
-            for (const p of ["live", "cover", "remix", "slowed", "10 hour"]) {
+            for (const p of ["live", "cover", "remix", "slowed", "instrumental", "karaoke", "10 hour"]) {
               if (lt.includes(p) && !lowerTitle.includes(p)) score -= 35;
             }
             if (score > bestScore) {
@@ -683,14 +858,13 @@ function ytAudioResolverPlugin(): Plugin {
           if (best) {
             // Kick off background download into temp cache immediately
             void downloadToCache(best.id);
-            res.end(
-              JSON.stringify({
-                videoId: best.id,
-                streamUrl: `/api/yt/stream?id=${encodeURIComponent(best.id)}`,
-                title: best.title,
-                score: bestScore,
-              })
-            );
+            const payload = {
+              videoId: best.id,
+              streamUrl: `/api/yt/stream?id=${encodeURIComponent(best.id)}`,
+              title: best.title,
+              score: bestScore,
+            };
+            res.end(setEndpointCache(resolveKey, payload));
             return;
           }
 
@@ -709,6 +883,13 @@ function ytAudioResolverPlugin(): Plugin {
           res.setHeader("Content-Type", "application/json");
           if (!q) {
             res.end(JSON.stringify({ tracks: [] }));
+            return;
+          }
+
+          const searchKey = `search:${q.toLowerCase()}`;
+          const cachedJson = getEndpointCache(searchKey);
+          if (cachedJson) {
+            res.end(cachedJson);
             return;
           }
 
@@ -791,7 +972,8 @@ function ytAudioResolverPlugin(): Plugin {
             }
           }
 
-          res.end(JSON.stringify({ tracks }));
+          const json = tracks.length > 0 ? setEndpointCache(searchKey, { tracks }) : JSON.stringify({ tracks });
+          res.end(json);
         } catch (err) {
           res.statusCode = 500;
           res.end(JSON.stringify({ tracks: [], error: String(err) }));
@@ -801,6 +983,11 @@ function ytAudioResolverPlugin(): Plugin {
       server.middlewares.use("/api/yt/home", async (_req, res) => {
         try {
           res.setHeader("Content-Type", "application/json");
+          const cachedJson = getEndpointCache("home");
+          if (cachedJson) {
+            res.end(cachedJson);
+            return;
+          }
           const yt = await getInnertube();
           const musicRes = await yt.music.search("Top Global Hits 2026", {
             type: "song",
@@ -842,7 +1029,8 @@ function ytAudioResolverPlugin(): Plugin {
               liked: false,
             });
           }
-          res.end(JSON.stringify({ tracks }));
+          const json = tracks.length > 0 ? setEndpointCache("home", { tracks }) : JSON.stringify({ tracks });
+          res.end(json);
         } catch (err) {
           res.statusCode = 500;
           res.end(JSON.stringify({ tracks: [], error: String(err) }));
@@ -855,6 +1043,12 @@ function ytAudioResolverPlugin(): Plugin {
           const url = new URL(req.url || "/", "http://localhost");
           const genresParam = (url.searchParams.get("genres") || "").trim();
           const artistsParam = (url.searchParams.get("artists") || "").trim();
+          const discoverKey = `discover:${genresParam.toLowerCase()}::${artistsParam.toLowerCase()}`;
+          const cachedJson = getEndpointCache(discoverKey);
+          if (cachedJson) {
+            res.end(cachedJson);
+            return;
+          }
 
           const genreQueries: Record<string, string> = {
             pop: "Top Global Pop Hits 2026",
@@ -940,7 +1134,8 @@ function ytAudioResolverPlugin(): Plugin {
               });
             }
           }
-          res.end(JSON.stringify({ tracks }));
+          const json = tracks.length > 0 ? setEndpointCache(discoverKey, { tracks }) : JSON.stringify({ tracks });
+          res.end(json);
         } catch (err) {
           res.statusCode = 500;
           res.end(JSON.stringify({ tracks: [], error: String(err) }));
@@ -1060,13 +1255,11 @@ function ytAudioResolverPlugin(): Plugin {
           const artist = url.searchParams.get("artist") || "";
           const title = url.searchParams.get("title") || "";
           const targetDuration = Number(url.searchParams.get("duration") || "0");
-          const reqQuality = Math.min(Number(url.searchParams.get("quality") || "720") || 720, 1080);
           const primaryArtist = artist.split(",")[0]?.trim() || "";
           const cleanTitle = cleanTrackTitle(title);
           const resolveCacheKey = `${cleanTitle.toLowerCase()}::${primaryArtist.toLowerCase()}::${Math.round(targetDuration)}`;
           const cachedResolve = videoResolveCache.get(resolveCacheKey);
           if (cachedResolve && cachedResolve.expiresAt > Date.now()) {
-            void downloadVideoToCache(cachedResolve.videoId, reqQuality);
             res.setHeader("Content-Type", "application/json");
             res.end(
               JSON.stringify({
@@ -1239,6 +1432,8 @@ function ytAudioResolverPlugin(): Plugin {
               "status",
               "whatsapp",
               "reaction",
+              "live",
+              "instrumental",
               "cover",
               "mashup",
               "remix",
@@ -1272,8 +1467,6 @@ function ytAudioResolverPlugin(): Plugin {
               ...payload,
               expiresAt: Date.now() + 30 * 60 * 1000,
             });
-            // Pre-warm progressive cache at requested quality while frontend mounts video player
-            void downloadVideoToCache(best.id, reqQuality);
             res.end(JSON.stringify(payload));
           } else {
             res.statusCode = 404;
@@ -1348,11 +1541,90 @@ function ytAudioResolverPlugin(): Plugin {
           } else {
             const safeId = videoId.replace(/[^a-zA-Z0-9_-]/g, "");
             const rawRange = req.headers.range;
-            if (
-              !findCachedAudioFile(safeId) &&
-              (!rawRange || String(rawRange).startsWith("bytes=0-"))
-            ) {
+            if (!findCachedAudioFile(safeId)) {
               void downloadToCache(videoId);
+
+              const direct = await getDirectAudioUrl(safeId).catch(() => null);
+              if (direct) {
+                const controller = new AbortController();
+                let reqClosed = false;
+                const onReqClose = () => {
+                  reqClosed = true;
+                  controller.abort();
+                };
+                res.once("close", onReqClose);
+                const connectTimer = setTimeout(() => controller.abort(), 8000);
+                try {
+                  const upHeaders: Record<string, string> = {
+                    "User-Agent": direct.ua,
+                  };
+                  if (rawRange) {
+                    upHeaders.Range = String(rawRange);
+                  }
+                  const up = await fetch(direct.url, {
+                    headers: upHeaders,
+                    signal: controller.signal,
+                  });
+                  clearTimeout(connectTimer);
+
+                  const nonzeroRange = rawRange && !String(rawRange).startsWith("bytes=0-");
+                  if (up.ok && (up.status === 200 || up.status === 206) &&
+                      (!nonzeroRange || up.status === 206) && up.body) {
+                    const outHeaders: Record<string, string> = {
+                      "Content-Type": up.headers.get("content-type") || direct.mimeType,
+                      "Accept-Ranges": up.headers.get("accept-ranges") || "bytes",
+                    };
+                    const contentRange = up.headers.get("content-range");
+                    const contentLength = up.headers.get("content-length");
+                    if (contentRange) outHeaders["Content-Range"] = contentRange;
+                    if (contentLength) outHeaders["Content-Length"] = contentLength;
+
+                    res.writeHead(up.status, outHeaders);
+                    const reader = up.body.getReader();
+                    try {
+                      while (!reqClosed) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value && value.byteLength > 0) {
+                          if (!res.write(Buffer.from(value))) {
+                            await new Promise<void>((resolve) => {
+                              const doneDrain = () => {
+                                res.off("drain", doneDrain);
+                                res.off("close", doneDrain);
+                                resolve();
+                              };
+                              res.once("drain", doneDrain);
+                              res.once("close", doneDrain);
+                            });
+                          }
+                        }
+                      }
+                    } finally {
+                      if (reqClosed) {
+                        void reader.cancel().catch(() => {});
+                      }
+                    }
+                    if (!res.writableEnded) res.end();
+                    res.off("close", onReqClose);
+                    return;
+                  }
+
+                  // Upstream rejected (403/410/etc.) before headers were sent: evict cache & fall back
+                  audioUrlCache.delete(safeId);
+                  audioUrlCache.delete(videoId);
+                } catch {
+                  clearTimeout(connectTimer);
+                  audioUrlCache.delete(safeId);
+                  audioUrlCache.delete(videoId);
+                } finally {
+                  res.off("close", onReqClose);
+                }
+                if (reqClosed || res.headersSent) {
+                  if (!res.writableEnded) res.end();
+                  return;
+                }
+              }
+
               const bin = resolveYtDlpBin();
               const proc = spawn(bin, [
                 "--js-runtimes",
@@ -1364,10 +1636,15 @@ function ytAudioResolverPlugin(): Plugin {
                 "-",
                 `https://www.youtube.com/watch?v=${safeId}`,
               ]);
-              res.statusCode = 200;
-              res.setHeader("Content-Type", "audio/webm");
-              proc.stdout.pipe(res);
-              req.on("close", () => {
+              let receivedAudio = false;
+              proc.stdout.once("data", (chunk: Buffer) => {
+                receivedAudio = true;
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "audio/webm");
+                res.write(chunk);
+                proc.stdout.pipe(res);
+              });
+              res.on("close", () => {
                 try {
                   proc.kill();
                 } catch {
@@ -1376,8 +1653,14 @@ function ytAudioResolverPlugin(): Plugin {
               });
               proc.on("error", () => {
                 if (!res.headersSent) {
-                  res.statusCode = 500;
+                  res.statusCode = 502;
                   res.end("Audio stream failed");
+                }
+              });
+              proc.on("close", (code) => {
+                if (!receivedAudio && !res.writableEnded) {
+                  res.statusCode = 502;
+                  res.end(`Audio source failed (${code ?? "unknown"})`);
                 }
               });
               return;

@@ -29,9 +29,8 @@ ringbuf = "0.4"
 biquad = "0.4"
 rustfft = "6.2"
 
-# Local Library Tags & SQLite Cache
+# Local Library Tags
 lofty = "0.22"
-rusqlite = { version = "0.33", features = ["bundled"] }
 walkdir = "2.5"
 
 # Spotify Web API & YouTube Sidecar HTTP

@@ -48,4 +48,40 @@ describe("resolveYouTubeShortcut", () => {
     expect(res?.type).toBe("seek_to");
     expect(res?.hud).toBe("+1 Frame");
   });
+
+  it("handles N, P, Shift+ArrowLeft, Shift+ArrowRight, and Escape", () => {
+    expect(resolveYouTubeShortcut("n", false, baseCtx)).toEqual({
+      type: "next_track",
+      hud: "Next Track",
+    });
+    expect(resolveYouTubeShortcut("N", true, baseCtx)).toEqual({
+      type: "next_track",
+      hud: "Next Track",
+    });
+    expect(resolveYouTubeShortcut("p", false, baseCtx)).toEqual({
+      type: "prev_track",
+      hud: "Previous Track",
+    });
+    expect(resolveYouTubeShortcut("P", true, baseCtx)).toEqual({
+      type: "prev_track",
+      hud: "Previous Track",
+    });
+    expect(resolveYouTubeShortcut("ArrowLeft", true, baseCtx)).toEqual({
+      type: "prev_track",
+      hud: "Previous Track",
+    });
+    expect(resolveYouTubeShortcut("ArrowRight", true, baseCtx)).toEqual({
+      type: "next_track",
+      hud: "Next Track",
+    });
+    expect(resolveYouTubeShortcut("Escape", false, baseCtx)).toEqual({
+      type: "escape",
+      hud: "Close",
+    });
+  });
+
+  it("does NOT handle ? so App.tsx remains the single owner of global ShortcutsModal", () => {
+    expect(resolveYouTubeShortcut("?", false, baseCtx)).toBeNull();
+    expect(resolveYouTubeShortcut("?", true, baseCtx)).toBeNull();
+  });
 });

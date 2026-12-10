@@ -2,17 +2,18 @@ use anyhow::{Context, Result};
 use biquad::{Biquad, Coefficients, DirectForm1, ToHertz, Type, Q_BUTTERWORTH_F32};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{
-    traits::{Consumer, Producer, Split},
+    traits::{Consumer, Observer, Producer, Split},
     HeapRb,
 };
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs::File,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +32,16 @@ use tauri::{AppHandle, Emitter};
 const EQ_FREQS_HZ: [f32; 10] = [
     32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub backend: String,
+    pub max_sample_rate_hz: u32,
+    pub is_default: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,13 +130,118 @@ impl EqBank {
     }
 }
 
+pub fn resolve_actual_mode(wasapi_exclusive: bool, exclusive_configured: bool) -> String {
+    if exclusive_configured {
+        "WASAPI Exclusive".to_string()
+    } else if wasapi_exclusive {
+        "WASAPI Shared (Fallback)".to_string()
+    } else {
+        "WASAPI Shared".to_string()
+    }
+}
+
+fn device_max_sample_rate(device: &cpal::Device) -> u32 {
+    if let Ok(ranges) = device.supported_output_configs() {
+        let max_rate = ranges.map(|r| r.max_sample_rate().0).max();
+        if let Some(rate) = max_rate {
+            return rate;
+        }
+    }
+    device
+        .default_output_config()
+        .map(|c| c.sample_rate().0)
+        .unwrap_or(48_000)
+}
+
+pub fn list_output_devices() -> Vec<AudioOutputDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let mut devices = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Ok(iter) = host.output_devices() {
+        for (idx, dev) in iter.enumerate() {
+            let name = dev
+                .name()
+                .unwrap_or_else(|_| format!("Output Device {}", idx + 1));
+            let id = if seen_ids.insert(name.clone()) {
+                name.clone()
+            } else {
+                let unique = format!("{name} ({})", idx + 1);
+                seen_ids.insert(unique.clone());
+                unique
+            };
+            let is_default = default_name
+                .as_deref()
+                .map(|dn| dn == name)
+                .unwrap_or(idx == 0);
+            devices.push(AudioOutputDeviceInfo {
+                id,
+                name,
+                backend: "WASAPI Shared".to_string(),
+                max_sample_rate_hz: device_max_sample_rate(&dev),
+                is_default,
+            });
+        }
+    }
+
+    if devices.is_empty() {
+        if let Some(dev) = host.default_output_device() {
+            let name = dev
+                .name()
+                .unwrap_or_else(|_| "System Default Output".to_string());
+            devices.push(AudioOutputDeviceInfo {
+                id: name.clone(),
+                name,
+                backend: "WASAPI Shared".to_string(),
+                max_sample_rate_hz: device_max_sample_rate(&dev),
+                is_default: true,
+            });
+        }
+    }
+
+    devices
+}
+
+fn select_output_device(host: &cpal::Host, device_id: Option<&str>) -> Result<cpal::Device> {
+    if let Some(req_id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(iter) = host.output_devices() {
+            let mut seen_ids = HashSet::new();
+            for (idx, dev) in iter.enumerate() {
+                let name = dev
+                    .name()
+                    .unwrap_or_else(|_| format!("Output Device {}", idx + 1));
+                let unique_id = if seen_ids.insert(name.clone()) {
+                    name.clone()
+                } else {
+                    let unique = format!("{name} ({})", idx + 1);
+                    seen_ids.insert(unique.clone());
+                    unique
+                };
+                if unique_id == req_id || name == req_id {
+                    return Ok(dev);
+                }
+            }
+        }
+    }
+    host.default_output_device()
+        .context("No Windows WASAPI output device found")
+}
+
 pub struct AudioEngine {
     paused: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU32>,
     seek_target_ms: Arc<AtomicI64>,
     eq_version: Arc<AtomicU64>,
-    eq_shared: Arc<Mutex<(bool, [f32; 10])>>,
+    eq_enabled: Arc<AtomicBool>,
+    eq_gains_bits: Arc<[AtomicU32; 10]>,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioEngine {
@@ -136,7 +252,10 @@ impl AudioEngine {
             volume_bits: Arc::new(AtomicU32::new(0.78f32.to_bits())),
             seek_target_ms: Arc::new(AtomicI64::new(-1)),
             eq_version: Arc::new(AtomicU64::new(1)),
-            eq_shared: Arc::new(Mutex::new((true, [0.0; 10]))),
+            eq_enabled: Arc::new(AtomicBool::new(true)),
+            eq_gains_bits: Arc::new(std::array::from_fn(|_| {
+                AtomicU32::new(0.0f32.to_bits())
+            })),
         }
     }
 
@@ -159,13 +278,32 @@ impl AudioEngine {
     }
 
     pub fn set_eq(&self, enabled: bool, gains: [f32; 10]) {
-        if let Ok(mut shared) = self.eq_shared.lock() {
-            *shared = (enabled, gains);
-            self.eq_version.fetch_add(1, Ordering::Release);
+        self.eq_enabled.store(enabled, Ordering::Release);
+        for (slot, gain) in self.eq_gains_bits.iter().zip(gains.iter()) {
+            slot.store(gain.to_bits(), Ordering::Release);
         }
+        self.eq_version.fetch_add(1, Ordering::Release);
     }
 
-    pub fn play_file(&self, app: AppHandle, path: String, _wasapi_exclusive: bool) -> Result<()> {
+    pub fn read_eq_snapshot(&self) -> (bool, [f32; 10]) {
+        let enabled = self.eq_enabled.load(Ordering::Acquire);
+        let gains = std::array::from_fn(|i| f32::from_bits(self.eq_gains_bits[i].load(Ordering::Acquire)));
+        (enabled, gains)
+    }
+
+    pub fn stop(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+        self.seek_target_ms.store(-1, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn play_file(
+        &self,
+        app: AppHandle,
+        path: String,
+        wasapi_exclusive: bool,
+        device_id: Option<String>,
+    ) -> Result<()> {
         // Increment generation atomically so any prior decode thread exits immediately
         let session_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(false, Ordering::Relaxed);
@@ -176,21 +314,27 @@ impl AudioEngine {
         let volume_bits = Arc::clone(&self.volume_bits);
         let seek_target_ms = Arc::clone(&self.seek_target_ms);
         let eq_version = Arc::clone(&self.eq_version);
-        let eq_shared = Arc::clone(&self.eq_shared);
+        let eq_enabled = Arc::clone(&self.eq_enabled);
+        let eq_gains_bits = Arc::clone(&self.eq_gains_bits);
 
         thread::spawn(move || {
             if let Err(err) = run_playback_loop(
                 app.clone(),
                 Path::new(&path),
+                wasapi_exclusive,
+                device_id.as_deref(),
                 session_gen,
-                generation,
+                Arc::clone(&generation),
                 paused,
                 volume_bits,
                 seek_target_ms,
                 eq_version,
-                eq_shared,
+                eq_enabled,
+                eq_gains_bits,
             ) {
-                let _ = app.emit("audio:error", format!("{err}"));
+                if generation.load(Ordering::Acquire) == session_gen {
+                    let _ = app.emit("audio:error", serde_json::json!({ "generationId": session_gen, "error": format!("{err}") }));
+                }
                 eprintln!("Audio playback error: {err:?}");
             }
         });
@@ -242,13 +386,16 @@ fn select_output_config(device: &cpal::Device, desired_rate: u32) -> Result<cpal
 fn run_playback_loop(
     app: AppHandle,
     path: &Path,
+    wasapi_exclusive: bool,
+    device_id: Option<&str>,
     session_gen: u64,
     generation: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
     seek_target_ms: Arc<AtomicI64>,
     eq_version: Arc<AtomicU64>,
-    eq_shared: Arc<Mutex<(bool, [f32; 10])>>,
+    eq_enabled: Arc<AtomicBool>,
+    eq_gains_bits: Arc<[AtomicU32; 10]>,
 ) -> Result<()> {
     let t0 = Instant::now();
     let file = File::open(path).context("Failed to open audio file")?;
@@ -286,12 +433,11 @@ fn run_playback_loop(
     let decoder_ms = t0.elapsed().as_millis() as u64;
 
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .context("No Windows WASAPI output device found")?;
+    let device = select_output_device(&host, device_id)?;
     let out_config = select_output_config(&device, in_rate)?;
     let out_rate = out_config.sample_rate.0;
     let out_channels = out_config.channels as usize;
+    let actual_mode = resolve_actual_mode(wasapi_exclusive, false);
     let device_ms = t0.elapsed().as_millis() as u64;
 
     // Ring buffer capacity defined explicitly in frames (2s of output frames)
@@ -365,6 +511,7 @@ fn run_playback_loop(
     let prefill_target_samples = ((out_rate as usize) / 8) * out_channels; // ~125 ms
     let mut prefilled_samples = 0usize;
     let mut overruns: u64 = 0;
+    let mut reached_eof = false;
 
     let ratio = (in_rate as f64) / (out_rate as f64);
 
@@ -391,10 +538,12 @@ fn run_playback_loop(
 
         let cur_eq_ver = eq_version.load(Ordering::Acquire);
         if cur_eq_ver != seen_eq_ver {
-            if let Ok(shared) = eq_shared.try_lock() {
-                local_eq.set_gains(shared.0, shared.1);
-                seen_eq_ver = cur_eq_ver;
-            }
+            let enabled = eq_enabled.load(Ordering::Acquire);
+            let gains = std::array::from_fn(|i| {
+                f32::from_bits(eq_gains_bits[i].load(Ordering::Acquire))
+            });
+            local_eq.set_gains(enabled, gains);
+            seen_eq_ver = cur_eq_ver;
         }
 
         if paused.load(Ordering::Relaxed) && stream_started {
@@ -404,7 +553,10 @@ fn run_playback_loop(
 
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(_) => break,
+            Err(_) => {
+                reached_eof = true;
+                break;
+            }
         };
         if packet.track_id() != track_id {
             continue;
@@ -430,43 +582,60 @@ fn run_playback_loop(
                 continue;
             }
 
-            let out_frames = if in_rate == out_rate {
-                in_frames
-            } else {
-                ((in_frames as f64) / ratio).ceil() as usize
-            };
-
             batch_buf.clear();
-            for of in 0..out_frames {
-                let src_pos = (of as f64) * ratio;
-                let i0 = (src_pos.floor() as usize).min(in_frames - 1);
-                let i1 = (i0 + 1).min(in_frames - 1);
-                let frac = (src_pos - (i0 as f64)) as f32;
-
-                let l0 = samples[i0 * in_channels];
-                let l1 = samples[i1 * in_channels];
-                let l = l0 + (l1 - l0) * frac;
-
-                let r = if in_channels > 1 {
-                    let r0 = samples[i0 * in_channels + 1];
-                    let r1 = samples[i1 * in_channels + 1];
-                    r0 + (r1 - r0) * frac
-                } else {
-                    l
-                };
-
-                let (pl, pr) = local_eq.process_stereo(l, r);
-                batch_buf.push(pl);
-                if out_channels > 1 {
+            if in_rate == out_rate && in_channels == 2 && out_channels == 2 {
+                // 1:1 stereo fast-path (no resampling or channel expansion)
+                batch_buf.reserve(in_frames * 2);
+                for frame in samples.chunks_exact(2) {
+                    let (pl, pr) = local_eq.process_stereo(frame[0], frame[1]);
+                    batch_buf.push(pl);
                     batch_buf.push(pr);
-                }
 
-                let fft_slot = (decoded_frames as usize) % 64;
-                fft_ring[fft_slot] = Complex {
-                    re: (pl + pr) * 0.5,
-                    im: 0.0,
+                    let fft_slot = (decoded_frames as usize) % 64;
+                    fft_ring[fft_slot] = Complex {
+                        re: (pl + pr) * 0.5,
+                        im: 0.0,
+                    };
+                    decoded_frames += 1;
+                }
+            } else {
+                let out_frames = if in_rate == out_rate {
+                    in_frames
+                } else {
+                    ((in_frames as f64) / ratio).ceil() as usize
                 };
-                decoded_frames += 1;
+
+                for of in 0..out_frames {
+                    let src_pos = (of as f64) * ratio;
+                    let i0 = (src_pos.floor() as usize).min(in_frames - 1);
+                    let i1 = (i0 + 1).min(in_frames - 1);
+                    let frac = (src_pos - (i0 as f64)) as f32;
+
+                    let l0 = samples[i0 * in_channels];
+                    let l1 = samples[i1 * in_channels];
+                    let l = l0 + (l1 - l0) * frac;
+
+                    let r = if in_channels > 1 {
+                        let r0 = samples[i0 * in_channels + 1];
+                        let r1 = samples[i1 * in_channels + 1];
+                        r0 + (r1 - r0) * frac
+                    } else {
+                        l
+                    };
+
+                    let (pl, pr) = local_eq.process_stereo(l, r);
+                    batch_buf.push(pl);
+                    if out_channels > 1 {
+                        batch_buf.push(pr);
+                    }
+
+                    let fft_slot = (decoded_frames as usize) % 64;
+                    fft_ring[fft_slot] = Complex {
+                        re: (pl + pr) * 0.5,
+                        im: 0.0,
+                    };
+                    decoded_frames += 1;
+                }
             }
 
             // Batch-push into ring buffer to avoid per-sample spin/sleep
@@ -499,7 +668,7 @@ fn run_playback_loop(
                             input_rate_hz: in_rate,
                             output_rate_hz: out_rate,
                             output_channels: out_channels as u16,
-                            actual_mode: "WASAPI Shared".to_string(),
+                            actual_mode: actual_mode.clone(),
                         },
                     );
                 }
@@ -519,14 +688,28 @@ fn run_playback_loop(
                     .take(32)
                     .map(|c| (c.norm() / 16.0).clamp(0.05, 1.0))
                     .collect();
-                let _ = app.emit("audio:fft", bins);
+                let _ = app.emit("audio:fft", serde_json::json!({ "generationId": session_gen, "bins": bins }));
                 let pos_sec = (decoded_frames as f64) / (out_rate as f64);
-                let _ = app.emit("audio:tick", pos_sec);
+                let _ = app.emit("audio:tick", serde_json::json!({ "generationId": session_gen, "positionSec": pos_sec }));
             }
         }
     }
 
-    if !stream_started && generation.load(Ordering::Acquire) == session_gen {
+    if reached_eof && generation.load(Ordering::Acquire) == session_gen {
+        if !stream_started {
+            let _ = stream.play();
+        }
+        let drain_start = Instant::now();
+        while !producer.is_empty()
+            && generation.load(Ordering::Acquire) == session_gen
+            && drain_start.elapsed() < Duration::from_millis(2200)
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        if generation.load(Ordering::Acquire) == session_gen {
+            let _ = app.emit("audio:ended", serde_json::json!({ "generationId": session_gen }));
+        }
+    } else if !stream_started && generation.load(Ordering::Acquire) == session_gen {
         let _ = stream.play();
     }
 
@@ -547,11 +730,53 @@ mod tests {
     }
 
     #[test]
-    fn audio_engine_generation_increments_on_seek_and_eq() {
+    fn audio_engine_lock_free_eq_and_seek_update_atomically() {
         let engine = AudioEngine::new();
         assert_eq!(engine.current_generation(), 0);
-        engine.set_eq(true, [1.0; 10]);
+        let initial_ver = engine.eq_version.load(Ordering::Acquire);
+        let expected_gains = [-6.0, -3.0, 0.0, 1.5, 3.0, 4.5, 2.0, 0.0, -1.5, 6.0];
+        engine.set_eq(false, expected_gains);
+        assert_eq!(engine.eq_version.load(Ordering::Acquire), initial_ver + 1);
+        let (enabled, actual_gains) = engine.read_eq_snapshot();
+        assert!(!enabled);
+        assert_eq!(actual_gains, expected_gains);
+
         engine.seek_seconds(12.5);
         assert_eq!(engine.seek_target_ms.load(Ordering::Acquire), 12500);
+    }
+
+    #[test]
+    fn audio_engine_stop_increments_generation_and_resets_state() {
+        let engine = AudioEngine::new();
+        assert_eq!(engine.current_generation(), 0);
+        engine.set_paused(true);
+        engine.seek_seconds(42.0);
+        engine.stop();
+        assert_eq!(engine.current_generation(), 1);
+        assert!(!engine.paused.load(Ordering::Relaxed));
+        assert_eq!(engine.seek_target_ms.load(Ordering::Acquire), -1);
+        engine.stop();
+        assert_eq!(engine.current_generation(), 2);
+    }
+
+    #[test]
+    fn list_output_devices_returns_valid_entries() {
+        let devices = list_output_devices();
+        for dev in &devices {
+            assert!(!dev.id.is_empty());
+            assert!(!dev.name.is_empty());
+            assert!(dev.max_sample_rate_hz > 0);
+            assert_eq!(dev.backend, "WASAPI Shared");
+        }
+        if !devices.is_empty() {
+            assert!(devices.iter().any(|d| d.is_default));
+        }
+    }
+
+    #[test]
+    fn resolve_actual_mode_is_truthful() {
+        assert_eq!(resolve_actual_mode(false, false), "WASAPI Shared");
+        assert_eq!(resolve_actual_mode(true, false), "WASAPI Shared (Fallback)");
+        assert_eq!(resolve_actual_mode(true, true), "WASAPI Exclusive");
     }
 }

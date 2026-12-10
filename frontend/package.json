@@ -12,12 +12,17 @@
   },
   "dependencies": {
     "@capacitor/android": "^9.1.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/browser": "^9.0.2",
     "@capacitor/core": "^9.1.1",
+    "@capacitor/filesystem": "^9.0.0",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-store": "^2.2.0",
+    "firebase": "^13.5.0",
     "lucide-react": "^0.475.0",
     "motion": "^12.4.7",
+    "music-metadata": "^13.2.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": "^0.173.0",
@@ -25,16 +30,18 @@
   },
   "devDependencies": {
     "@capacitor/cli": "^9.1.1",
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.0.9",
     "@tauri-apps/cli": "^2.2.7",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@types/three": "^0.173.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.2.9",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.2.0",
-    "vitest": "^3.0.7",
+    "vitest": "^4.1.12",
     "youtubei.js": "^18.3.0"
   }
 }
