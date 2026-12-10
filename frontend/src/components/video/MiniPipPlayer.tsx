@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { AnimatePresence, motion } from "motion/react";
 import { Maximize2, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -26,7 +27,23 @@ export function MiniPipPlayer() {
     setPositionFromAudio,
     setVideoPipOpen,
     setActiveView,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    currentTrack: s.currentTrack,
+    isPlaying: s.isPlaying,
+    volume: s.volume,
+    muted: s.muted,
+    playbackRate: s.playbackRate,
+    videoPipOpen: s.videoPipOpen,
+    videoQuality: s.videoQuality,
+    resolvedVideoId: s.resolvedVideoId,
+    lastSeekAt: s.lastSeekAt,
+    ambientEdgeColors: s.ambientEdgeColors,
+    togglePlay: s.togglePlay,
+    toggleMute: s.toggleMute,
+    setPositionFromAudio: s.setPositionFromAudio,
+    setVideoPipOpen: s.setVideoPipOpen,
+    setActiveView: s.setActiveView,
+  })));
 
   useEffect(() => {
     void getApiBase().then(setApiBase);

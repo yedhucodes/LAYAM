@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { resolveLocalFile } from "../../services/localFiles";
 import { recordDiagnostic } from "../../services/diagnosticLog";
 import { attachVideoAudioAnalysis, detachVideoAudioAnalysis } from "../../services/videoAudioEnergy";
@@ -88,7 +89,35 @@ export function AmbientVideoPlayer() {
     setAmbientEdgeColors,
     setVideoQuality,
     switchToAudioMode,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    currentTrack: s.currentTrack,
+    isPlaying: s.isPlaying,
+    volume: s.volume,
+    muted: s.muted,
+    playbackRate: s.playbackRate,
+    videoTheaterMode: s.videoTheaterMode,
+    ambientSettings: s.ambientSettings,
+    ambientEdgeColors: s.ambientEdgeColors,
+    resolvedVideoId: s.resolvedVideoId,
+    videoQuality: s.videoQuality,
+    lastSeekAt: s.lastSeekAt,
+    togglePlay: s.togglePlay,
+    nextTrack: s.nextTrack,
+    prevTrack: s.prevTrack,
+    seek: s.seek,
+    setPositionFromAudio: s.setPositionFromAudio,
+    setStreamDurationSec: s.setStreamDurationSec,
+    setVolume: s.setVolume,
+    toggleMute: s.toggleMute,
+    setPlaybackRate: s.setPlaybackRate,
+    setVideoTheaterMode: s.setVideoTheaterMode,
+    setVideoPipOpen: s.setVideoPipOpen,
+    setActiveView: s.setActiveView,
+    setAmbientSettings: s.setAmbientSettings,
+    setAmbientEdgeColors: s.setAmbientEdgeColors,
+    setVideoQuality: s.setVideoQuality,
+    switchToAudioMode: s.switchToAudioMode,
+  })));
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);

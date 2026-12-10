@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { RotateCcw, X } from "lucide-react";
 import { motion } from "motion/react";
 import { CSSProperties, useEffect, useRef } from "react";
@@ -25,7 +26,16 @@ export function EqualizerDialog({ open, onClose }: EqualizerDialogProps) {
     setEqBandGain,
     applyEqPreset,
     setCrossfadeSec,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    eqEnabled: s.eqEnabled,
+    eqPresetName: s.eqPresetName,
+    eqBands: s.eqBands,
+    crossfadeSec: s.crossfadeSec,
+    setEqEnabled: s.setEqEnabled,
+    setEqBandGain: s.setEqBandGain,
+    applyEqPreset: s.applyEqPreset,
+    setCrossfadeSec: s.setCrossfadeSec,
+  })));
 
   useEffect(() => {
     const dialog = dialogRef.current;

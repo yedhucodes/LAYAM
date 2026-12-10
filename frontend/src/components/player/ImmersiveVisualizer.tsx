@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { AnimatePresence, motion, useMotionValue, useSpring } from "motion/react";
 import { ArrowLeft, Disc3, Film, Heart, Pause, Play, Radio } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -23,7 +24,23 @@ export function ImmersiveVisualizer() {
     toggleLike,
     playTrack,
     switchToVideoMode,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    currentTrack: s.currentTrack,
+    isPlaying: s.isPlaying,
+    lyrics: s.lyrics,
+    positionSec: s.positionSec,
+    wasapiExclusive: s.wasapiExclusive,
+    extractedPalette: s.extractedPalette,
+    queue: s.queue,
+    recommendedTracks: s.recommendedTracks,
+    selectedGenres: s.selectedGenres,
+    setActiveView: s.setActiveView,
+    seek: s.seek,
+    togglePlay: s.togglePlay,
+    toggleLike: s.toggleLike,
+    playTrack: s.playTrack,
+    switchToVideoMode: s.switchToVideoMode,
+  })));
 
   const hasSyncedLyrics =
     lyrics.length > 1 ||

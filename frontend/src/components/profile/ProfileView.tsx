@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import {
   Clock,
   Disc3,
@@ -58,7 +59,24 @@ export function ProfileView({
     setSelectedPlaylistId,
     setSearchQuery,
     createPlaylist,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    authUser: s.authUser,
+    tracks: s.tracks,
+    playlists: s.playlists,
+    playHistory: s.playHistory,
+    selectedGenres: s.selectedGenres,
+    artistWeights: s.artistWeights,
+    totalListeningSec: s.totalListeningSec,
+    totalPlaysCount: s.totalPlaysCount,
+    spotifyConnected: s.spotifyConnected,
+    spotifyUser: s.spotifyUser,
+    toggleLike: s.toggleLike,
+    toggleGenre: s.toggleGenre,
+    setActiveView: s.setActiveView,
+    setSelectedPlaylistId: s.setSelectedPlaylistId,
+    setSearchQuery: s.setSearchQuery,
+    createPlaylist: s.createPlaylist,
+  })));
 
   const [activeTab, setActiveTab] = useState<"liked" | "history" | "playlists">("liked");
   const [newPlName, setNewPlName] = useState("");

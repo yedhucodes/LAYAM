@@ -23,7 +23,6 @@ import {
   Radio,
   Search,
   Settings,
-  Sparkles,
   Square,
   Trash2,
   Users,
@@ -31,7 +30,6 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { ChangeEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FluidShaderCanvas } from "./components/glass/FluidShaderCanvas";
 import { LiquidGlassButton } from "./components/glass/LiquidGlassButton";
 import { LiquidLogo3D } from "./components/glass/LiquidLogo3D";
 import {
@@ -45,6 +43,7 @@ import { TrackSkeleton } from "./components/glass/TrackSkeleton";
 import { extractPaletteFromImageUrl } from "./components/glass/thumbnailPalette";
 import { MobileBottomNav } from "./components/navigation/MobileBottomNav";
 import { FloatingLiquidDock } from "./components/player/FloatingLiquidDock";
+import { PlaybackBackdrop } from "./components/player/PlaybackBackdrop";
 import { NowPlayingPanel } from "./components/player/NowPlayingPanel";
 import { MiniPipPlayer } from "./components/video/MiniPipPlayer";
 import {
@@ -58,6 +57,8 @@ import {
 } from "./services/keyboardShortcuts";
 import { fetchSyncedLyrics } from "./services/lyricsService";
 import { GENRE_CATALOG } from "./services/recommendationEngine";
+import { selectUpcomingTrack } from "./services/playbackQueue";
+import { PlaybackTimingProbe } from "./services/playbackMetrics";
 import {
   buildSpotifyAuthUrl,
   exchangeSpotifyCode,
@@ -86,8 +87,6 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import {
   cancelPendingPrefetch,
-  getUpcomingQueueTracks,
-  prefetchQueueMedia,
   prefetchTrackRoute,
   resolveSpotifyTrackToYoutube,
   resolveTrackVideoRoute,
@@ -171,8 +170,6 @@ export default function App() {
     selectedPlaylistId,
     mediaMode,
     videoTheaterMode,
-    ambientSettings,
-    ambientEdgeColors,
     extractedPalette,
     spotifyClientId,
     resolvedStreamUrl,
@@ -259,8 +256,6 @@ export default function App() {
       selectedPlaylistId: s.selectedPlaylistId,
       mediaMode: s.mediaMode,
       videoTheaterMode: s.videoTheaterMode,
-      ambientSettings: s.ambientSettings,
-      ambientEdgeColors: s.ambientEdgeColors,
       extractedPalette: s.extractedPalette,
       spotifyClientId: s.spotifyClientId,
       resolvedStreamUrl: s.resolvedStreamUrl,
@@ -363,7 +358,14 @@ export default function App() {
   } | null>(null);
   const retryingRouteRef = useRef<string | null>(null);
   const failedRouteRef = useRef<{ trackId: string; attempted: boolean } | null>(null);
-  const prefetchedNextRef = useRef<{ currentId: string; nextId: string; at: number } | null>(null);
+  const preparedNextRef = useRef<{
+    currentId: string;
+    nextId: string;
+    deck: AudioDeckId;
+    streamUrl: string;
+    videoId: string | null;
+  } | null>(null);
+  const playbackTimingRef = useRef(new PlaybackTimingProbe());
   const sleepFadeTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -377,6 +379,12 @@ export default function App() {
     retryingRouteRef.current = null;
     failedRouteRef.current = null;
   }, [currentTrack]);
+
+  useEffect(() => {
+    if (isPlaying && currentTrack.id !== "empty-idle") {
+      playbackTimingRef.current.begin(currentTrack.id, currentTrack.source);
+    }
+  }, [currentTrack.id, currentTrack.source, isPlaying]);
 
   const showToast = useCallback(
     (
@@ -651,14 +659,17 @@ export default function App() {
     if (currentTrack.source === "local" && !currentTrack.sourceUri.startsWith("blob:") && !currentTrack.sourceUri.startsWith("layam-file:")) return;
     const handoff = crossfadedStreamRef.current;
     if (handoff && handoff.trackId === currentTrack.id) {
-      crossfadedStreamRef.current = null;
+      playbackTimingRef.current.routeReady(currentTrack.id);
       setRoutingState("routed", handoff.streamUrl, handoff.videoId);
       return;
     }
     if (currentTrack.sourceUri.startsWith("blob:") || currentTrack.sourceUri.startsWith("layam-file:")) {
       let active = true;
       void resolveLocalFile(currentTrack.sourceUri).then((url) => {
-        if (active) setRoutingState("routed", url, null);
+        if (active) {
+          playbackTimingRef.current.routeReady(currentTrack.id);
+          setRoutingState("routed", url, null);
+        }
       }).catch((error) => {
         if (active) {
           recordDiagnostic("local playback", String(error), { source: currentTrack.source });
@@ -676,6 +687,7 @@ export default function App() {
         return;
       }
       if (resolved?.streamUrl) {
+        playbackTimingRef.current.routeReady(targetTrackId);
         setRoutingState("routed", resolved.streamUrl, resolved.videoId);
       } else {
         recordDiagnostic("audio route", "No playable stream was found", { source: currentTrack.source });
@@ -800,6 +812,10 @@ export default function App() {
     if (handoffPending) {
       return;
     }
+    if (resolvedStreamUrl && crossfadedStreamRef.current?.trackId === currentTrack.id &&
+        crossfadedStreamRef.current.streamUrl === resolvedStreamUrl) {
+      crossfadedStreamRef.current = null;
+    }
 
     if (!resolvedStreamUrl) {
       cancelOngoingCrossfade();
@@ -837,20 +853,6 @@ export default function App() {
             showToast("Press Play to start audio in this browser.", { tone: "error" });
           }
         });
-      }
-      const state = usePlayerStore.getState();
-      const queuedNext = getUpcomingQueueTracks(state.queue, state.currentTrack, 1)[0];
-      const recentIds = new Set(state.playHistory.slice(0, 12).map((entry) => entry.trackId));
-      recentIds.add(state.currentTrack.id);
-      const recommendedNext = state.autoplayEnabled && !state.shuffle && state.queueMode !== "radio"
-        ? state.recommendedTracks.find((item) => !recentIds.has(item.track.id))?.track
-        : null;
-      const nextToWarm = recommendedNext ?? queuedNext;
-      const previous = prefetchedNextRef.current;
-      if (nextToWarm && (!previous || previous.currentId !== state.currentTrack.id ||
-          previous.nextId !== nextToWarm.id || Date.now() - previous.at > 10 * 60_000)) {
-        prefetchedNextRef.current = { currentId: state.currentTrack.id, nextId: nextToWarm.id, at: Date.now() };
-        prefetchQueueMedia([nextToWarm]);
       }
     } else {
       el.pause();
@@ -1179,44 +1181,92 @@ export default function App() {
 
   const pickCrossfadeCandidate = useCallback((): Track | null => {
     const s = usePlayerStore.getState();
-    const {
-      queue: q,
-      currentTrack: cur,
-      shuffle: isShuffle,
-      autoplayEnabled: autoOn,
-      recommendedTracks: recs,
-      queueMode: qMode,
-      playHistory: hist,
-    } = s;
-    if (q.length === 0 && recs.length === 0) return null;
-    const idx = q.findIndex((t) => t.id === cur.id);
-    const recentIds = new Set(hist.slice(0, 12).map((h) => h.trackId));
-    recentIds.add(cur.id);
-
-    let chosen: Track | undefined;
-    if (qMode === "radio" && !isShuffle && idx !== -1 && idx + 1 < q.length) {
-      chosen = q[idx + 1];
-    } else if (autoOn && !isShuffle && recs.length > 0) {
-      chosen = recs.find((r) => !recentIds.has(r.track.id))?.track;
-    }
-    if (!chosen && q.length > 0) {
-      if (isShuffle && q.length > 1) {
-        const pool = q.filter((t) => t.id !== cur.id);
-        chosen = pool[Math.floor(Math.random() * pool.length)];
-      } else if (q.length > 1) {
-        chosen = q[(idx + 1) % q.length];
-      }
-    }
-    if (!chosen || chosen.id === cur.id || chosen.mediaKind === "video") {
+    if (s.shuffle || s.repeatMode === "one") return null;
+    const chosen = selectUpcomingTrack({
+      queue: s.queue,
+      currentTrack: s.currentTrack,
+      shuffle: s.shuffle,
+      autoplayEnabled: s.autoplayEnabled,
+      recommendedTracks: s.recommendedTracks,
+      queueMode: s.queueMode,
+      repeatMode: s.repeatMode,
+      autoAdvance: true,
+      recentTrackIds: s.playHistory.slice(0, 12).map((entry) => entry.trackId),
+    });
+    if (!chosen || chosen.mediaKind === "video") {
       return null;
     }
     return chosen;
   }, []);
 
+  // The standby element, rather than a separate fetch, holds the next track's buffer.
+  useEffect(() => {
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData || connection?.effectiveType === "2g" || connection?.effectiveType === "slow-2g") {
+      preparedNextRef.current = null;
+      return;
+    }
+    if (!isPlaying || mediaMode !== "audio" || !resolvedStreamUrl) {
+      preparedNextRef.current = null;
+      return;
+    }
+    const candidate = pickCrossfadeCandidate();
+    if (!candidate) {
+      preparedNextRef.current = null;
+      return;
+    }
+    const standbyDeck: AudioDeckId = activeDeckRef.current === "primary" ? "secondary" : "primary";
+    const standbyEl = getDeckEl(standbyDeck);
+    if (!standbyEl) return;
+    const prepared = preparedNextRef.current;
+    if (prepared?.currentId === currentTrack.id && prepared.nextId === candidate.id &&
+        prepared.deck === standbyDeck && standbyEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    preparedNextRef.current = null;
+    standbyEl.pause();
+    standbyEl.removeAttribute("src");
+    standbyEl.load();
+    loadedStreamsRef.current[standbyDeck] = null;
+    void (async () => {
+      const local = candidate.sourceUri.startsWith("blob:") || candidate.sourceUri.startsWith("layam-file:");
+      const resolved = local
+        ? { streamUrl: await resolveLocalFile(candidate.sourceUri), videoId: null }
+        : await resolveSpotifyTrackToYoutube(candidate, controller.signal);
+      if (!resolved?.streamUrl || cancelled || usePlayerStore.getState().currentTrack.id !== currentTrack.id ||
+          activeDeckRef.current === standbyDeck) return;
+      standbyEl.preload = "auto";
+      standbyEl.src = resolved.streamUrl;
+      standbyEl.load();
+      standbyEl.volume = usePlayerStore.getState().muted ? 0 : usePlayerStore.getState().volume;
+      attachAudioDsp(standbyEl, standbyDeck);
+      setDeckGain(standbyDeck, 0);
+      loadedStreamsRef.current[standbyDeck] = resolved.streamUrl;
+      preparedNextRef.current = {
+        currentId: currentTrack.id,
+        nextId: candidate.id,
+        deck: standbyDeck,
+        streamUrl: resolved.streamUrl,
+        videoId: resolved.videoId ?? null,
+      };
+    })().catch((error) => {
+      if (!cancelled) recordDiagnostic("next track preparation", String(error), { source: candidate.source });
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isPlaying, mediaMode, resolvedStreamUrl, currentTrack.id, queue, recommendedTracks,
+    autoplayEnabled, pickCrossfadeCandidate, getDeckEl]);
+
   const triggerDeckCrossfade = useCallback(
     async (outgoingDeck: AudioDeckId, candidate: Track) => {
       if (crossfadeInProgressRef.current) return;
       crossfadeInProgressRef.current = true;
+      const outgoingTrackId = usePlayerStore.getState().currentTrack.id;
       const incomingDeck: AudioDeckId =
         outgoingDeck === "primary" ? "secondary" : "primary";
       const standbyEl = getDeckEl(incomingDeck);
@@ -1227,8 +1277,14 @@ export default function App() {
       }
 
       try {
-        const resolved = candidate.sourceUri.startsWith("blob:")
-          ? { streamUrl: candidate.sourceUri, videoId: null }
+        const prepared = preparedNextRef.current;
+        const alreadyPrepared = prepared?.currentId === usePlayerStore.getState().currentTrack.id &&
+          prepared.nextId === candidate.id && prepared.deck === incomingDeck &&
+          standbyEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+        const resolved = alreadyPrepared
+          ? { streamUrl: prepared.streamUrl, videoId: prepared.videoId }
+          : candidate.sourceUri.startsWith("blob:") || candidate.sourceUri.startsWith("layam-file:")
+          ? { streamUrl: await resolveLocalFile(candidate.sourceUri), videoId: null }
           : await resolveSpotifyTrackToYoutube(candidate);
 
         const stateNow = usePlayerStore.getState();
@@ -1236,6 +1292,8 @@ export default function App() {
           !resolved?.streamUrl ||
           !stateNow.isPlaying ||
           stateNow.mediaMode !== "audio" ||
+          stateNow.currentTrack.id !== outgoingTrackId ||
+          activeDeckRef.current !== outgoingDeck ||
           stateNow.currentTrack.id === candidate.id
         ) {
           crossfadeInProgressRef.current = false;
@@ -1243,8 +1301,10 @@ export default function App() {
         }
 
         loadedStreamsRef.current[incomingDeck] = resolved.streamUrl;
-        standbyEl.src = resolved.streamUrl;
-        standbyEl.load();
+        if (!alreadyPrepared) {
+          standbyEl.src = resolved.streamUrl;
+          standbyEl.load();
+        }
         standbyEl.volume = stateNow.muted ? 0 : stateNow.volume;
         standbyEl.playbackRate = stateNow.playbackRate;
         attachAudioDsp(standbyEl, incomingDeck);
@@ -1253,6 +1313,8 @@ export default function App() {
         setMasterGain(1);
 
         await standbyEl.play();
+        playbackTimingRef.current.begin(candidate.id, candidate.source);
+        playbackTimingRef.current.playing(candidate.id);
 
         const fadeSec = Math.max(0.5, stateNow.crossfadeSec);
         rampCrossfade(outgoingDeck, incomingDeck, fadeSec);
@@ -1261,6 +1323,7 @@ export default function App() {
           streamUrl: resolved.streamUrl,
           videoId: resolved.videoId ?? null,
         };
+        preparedNextRef.current = null;
         activeDeckRef.current = incomingDeck;
 
         if (stateNow.shuffle) {
@@ -1281,7 +1344,10 @@ export default function App() {
           crossfadeInProgressRef.current = false;
           crossfadeCleanupTimerRef.current = null;
         }, fadeSec * 1000 + 250);
-      } catch {
+      } catch (error) {
+        recordDiagnostic("crossfade", error instanceof Error ? error.message : String(error), {
+          source: candidate.source,
+        });
         crossfadeInProgressRef.current = false;
       }
     },
@@ -1292,6 +1358,8 @@ export default function App() {
     cancelPendingPrefetch();
     cancelOngoingCrossfade();
     crossfadedStreamRef.current = null;
+    preparedNextRef.current = null;
+    playbackTimingRef.current.begin(track.id, track.source);
     playTrack(track);
     if (track.mediaKind === "video") return;
 
@@ -1363,11 +1431,6 @@ export default function App() {
     return items.slice(0, 8);
   }, [tracks, playlists]);
 
-  const shaderColors: [string, string, string] =
-    mediaMode === "video" && ambientSettings.enabled
-      ? [ambientEdgeColors[0], ambientEdgeColors[1], ambientEdgeColors[2]]
-      : extractedPalette;
-
   const userInitial =
     authUser?.name?.slice(0, 1).toUpperCase() ??
     spotifyUser?.slice(0, 1).toUpperCase() ??
@@ -1376,26 +1439,41 @@ export default function App() {
   const createAudioDeckHandlers = (deck: AudioDeckId) => ({
     onLoadStart: () => {
       if (activeDeckRef.current !== deck) return;
-      if (resolvedStreamUrl) setRoutingState("resolving", resolvedStreamUrl);
+      const state = usePlayerStore.getState();
+      playbackTimingRef.current.mediaLoad(state.currentTrack.id);
+      if (state.resolvedStreamUrl) setRoutingState("resolving", state.resolvedStreamUrl);
     },
     onCanPlay: () => {
       if (activeDeckRef.current !== deck) return;
-      if (resolvedStreamUrl) setRoutingState("routed", resolvedStreamUrl);
+      const state = usePlayerStore.getState();
+      if (state.resolvedStreamUrl) setRoutingState("routed", state.resolvedStreamUrl);
     },
     onPlaying: () => {
       if (activeDeckRef.current !== deck) return;
-      if (resolvedStreamUrl) setRoutingState("routed", resolvedStreamUrl);
+      const state = usePlayerStore.getState();
+      playbackTimingRef.current.playing(state.currentTrack.id);
+      if (state.resolvedStreamUrl) setRoutingState("routed", state.resolvedStreamUrl);
     },
     onWaiting: () => {
       if (activeDeckRef.current !== deck) return;
-      if (resolvedStreamUrl) setRoutingState("resolving", resolvedStreamUrl);
+      const state = usePlayerStore.getState();
+      playbackTimingRef.current.waiting(state.currentTrack.id);
+      if (state.resolvedStreamUrl) setRoutingState("resolving", state.resolvedStreamUrl);
     },
     onStalled: () => {
       if (activeDeckRef.current !== deck) return;
       showToast("Audio stream buffering slowly…", { durationMs: 2500 });
     },
     onError: (event: React.SyntheticEvent<HTMLAudioElement>) => {
-      if (activeDeckRef.current !== deck) return;
+      if (activeDeckRef.current !== deck) {
+        if (preparedNextRef.current?.deck === deck) {
+          recordDiagnostic("next track preparation", "Standby audio could not load", {
+            mediaErrorCode: event.currentTarget.error?.code ?? null,
+          });
+          preparedNextRef.current = null;
+        }
+        return;
+      }
       if (resolvedStreamUrl && loadedStreamsRef.current[deck] === resolvedStreamUrl) {
         const audio = event.currentTarget;
         recordDiagnostic("audio playback", "Audio element could not load the stream", {
@@ -1503,6 +1581,32 @@ export default function App() {
           usePlayerStore.setState({ isPlaying: false });
           clearSleepTimer();
           showToast("Sleep timer ended playback.", { tone: "info" });
+          return;
+        }
+        const prepared = preparedNextRef.current;
+        const candidate = st.repeatMode === "one" ? null : pickCrossfadeCandidate();
+        const standby = prepared ? getDeckEl(prepared.deck) : null;
+        if (prepared && candidate?.id === prepared.nextId && prepared.currentId === st.currentTrack.id &&
+            standby && standby.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          setDeckGain(deck, 0);
+          setDeckGain(prepared.deck, 1);
+          activeDeckRef.current = prepared.deck;
+          crossfadedStreamRef.current = {
+            trackId: candidate.id,
+            streamUrl: prepared.streamUrl,
+            videoId: prepared.videoId,
+          };
+          preparedNextRef.current = null;
+          playbackTimingRef.current.begin(candidate.id, candidate.source);
+          if (standby.currentTime > 0.01) standby.currentTime = 0;
+          nextTrack({ autoAdvance: true });
+          void standby.play().catch((error: unknown) => {
+            recordDiagnostic("gapless playback", error instanceof Error ? error.message : String(error));
+          });
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+          loadedStreamsRef.current[deck] = null;
           return;
         }
         nextTrack({ autoAdvance: true });
@@ -1773,34 +1877,7 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Ambient WebGL2 Liquid Caustic Backdrop */}
-      <FluidShaderCanvas
-        colors={shaderColors}
-        isPlaying={isPlaying}
-        audioSource={mediaMode}
-        intensity={
-          mediaMode === "video" && ambientSettings.enabled
-            ? Math.max(1.15, ambientSettings.intensity * 1.45)
-            : 0.9
-        }
-      />
-
-      {/* Full-Viewport Video Ambilight Edge Wash */}
-      {mediaMode === "video" && ambientSettings.enabled && (
-        <div
-          aria-hidden="true"
-          style={{
-            opacity: Math.min(0.85, ambientSettings.intensity * 0.72),
-            background: [
-              `radial-gradient(ellipse 80% 45% at 50% 0%, ${ambientEdgeColors[0]}99 0%, transparent 72%)`,
-              `radial-gradient(ellipse 45% 80% at 100% 50%, ${ambientEdgeColors[1]}88 0%, transparent 72%)`,
-              `radial-gradient(ellipse 80% 45% at 50% 100%, ${ambientEdgeColors[2]}99 0%, transparent 72%)`,
-              `radial-gradient(ellipse 45% 80% at 0% 50%, ${ambientEdgeColors[3]}88 0%, transparent 72%)`,
-            ].join(", "),
-          }}
-          className="pointer-events-none fixed inset-0 z-0 transition-all duration-300"
-        />
-      )}
+      <PlaybackBackdrop />
 
       {/* Top Global Bar */}
       <motion.header
@@ -2413,11 +2490,9 @@ export default function App() {
                       />
                       <div className="relative z-10 text-center">
                         <span className="font-mono text-[10px] font-semibold tracking-[0.26em] uppercase text-zinc-300">
-                          {currentTrack.quality.lossless
-                            ? "24-BIT LOSSLESS"
-                            : currentTrack.source === "youtube"
-                            ? "AD-FREE STREAM"
-                            : "SPOTIFY → YT AD-FREE"}
+                          {currentTrack.source === "local"
+                            ? currentTrack.quality.lossless ? "LOCAL LOSSLESS" : "LOCAL LIBRARY"
+                            : "NOW PLAYING"}
                         </span>
                         <h2 className="font-display mt-1 text-2xl sm:text-3xl font-extrabold tracking-tight text-white drop-shadow">
                           {currentTrack.artist}
@@ -2514,16 +2589,15 @@ export default function App() {
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div>
                         <h3 className="font-display text-sm font-bold text-white flex items-center gap-1.5">
-                          <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-                          Made For Your Genres
+                          Your genres
                         </h3>
                         <p className="text-[11px] text-zinc-200">
-                          Choose genres to tune your Spotify-style recommendation mix
+                          Choose genres to shape your recommendations
                         </p>
                       </div>
                       {loadingDiscover && (
-                        <span className="text-[11px] text-zinc-200 animate-pulse">
-                          Tuning mix…
+                        <span className="text-[11px] text-zinc-200">
+                          Loading…
                         </span>
                       )}
                     </div>
@@ -2532,11 +2606,9 @@ export default function App() {
                       {GENRE_CATALOG.map((genre) => {
                         const selected = selectedGenres.includes(genre.id);
                         return (
-                          <motion.button
+                          <button
                             key={genre.id}
                             type="button"
-                            whileHover={{ scale: 1.04 }}
-                            whileTap={{ scale: 0.94 }}
                             onClick={() => toggleGenre(genre.id)}
                             className={`px-3 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
                               selected
@@ -2545,22 +2617,19 @@ export default function App() {
                             }`}
                           >
                             {genre.label}
-                          </motion.button>
+                          </button>
                         );
                       })}
                     </div>
 
                     {loadingDiscover && recommendedTracks.length === 0 ? (
-                      <TrackSkeleton count={3} label="Tuning your genre affinity mix…" />
+                      <TrackSkeleton count={3} label="Loading recommendations…" />
                     ) : (
                       recommendedTracks.length > 0 && (
                         <div className="flex overflow-x-auto snap-x snap-mandatory gap-2.5 pb-1 sm:grid sm:grid-cols-2 xl:grid-cols-3 sm:overflow-visible sm:pb-0">
                           {recommendedTracks.slice(0, 6).map(({ track, reason }, idx) => (
-                            <motion.div
+                            <div
                               key={track.id}
-                              initial={{ opacity: 0, y: 8 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{ duration: 0.24, delay: idx * 0.03 }}
                               className={`snap-center shrink-0 w-[82%] sm:w-auto group flex items-center justify-between gap-2.5 p-2.5 rounded-2xl transition ${
                                 idx === 0
                                   ? "bg-emerald-400/[0.08] hover:bg-emerald-400/[0.13] border border-emerald-400/35"
@@ -2608,7 +2677,7 @@ export default function App() {
                               >
                                 <Radio className="h-3.5 w-3.5" />
                               </button>
-                            </motion.div>
+                            </div>
                           ))}
                         </div>
                       )
@@ -2885,7 +2954,7 @@ export default function App() {
                     {loadingHome && filteredTracks.length === 0 ? (
                       <TrackSkeleton
                         count={6}
-                        label="Scanning YouTube Music lossless feed…"
+                        label="Loading tracks…"
                       />
                     ) : filteredTracks.length === 0 ? (
                       <div className="rounded-2xl bg-white/[0.03] border border-white/[0.07] p-6 text-center space-y-2">
@@ -2983,7 +3052,7 @@ export default function App() {
                                   </button>
                                 )}
                                 <span className="font-mono rounded-full px-2 py-0.5 text-[10px] font-medium bg-white/[0.07] text-zinc-300 border border-white/10">
-                                  {track.quality.lossless
+                                  {track.source === "local" && track.quality.lossless
                                     ? `${track.quality.codec} ${track.quality.bitDepth}b/${(
                                         track.quality.sampleRateHz / 1000
                                       ).toFixed(0)}k`

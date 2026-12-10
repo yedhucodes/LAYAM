@@ -2,6 +2,7 @@ import { Check, Laptop, RefreshCw, Smartphone, Speaker, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauriRuntime, nativeListAudioDevices } from "../../services/tauriBridge";
+import { useShallow } from "zustand/react/shallow";
 import { usePlayerStore } from "../../store/playerStore";
 import { AudioDevice } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
@@ -22,7 +23,16 @@ export function AudioDeviceDialog({ open, onClose }: AudioDeviceDialogProps) {
     setActiveDevice,
     setDevices,
     setWasapiExclusive,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    devices: s.devices,
+    activeDeviceId: s.activeDeviceId,
+    wasapiExclusive: s.wasapiExclusive,
+    spotifyConnected: s.spotifyConnected,
+    spotifyDevices: s.spotifyDevices,
+    setActiveDevice: s.setActiveDevice,
+    setDevices: s.setDevices,
+    setWasapiExclusive: s.setWasapiExclusive,
+  })));
 
   const [refreshing, setRefreshing] = useState(false);
   const [statusLabel, setStatusLabel] = useState<string | null>(null);

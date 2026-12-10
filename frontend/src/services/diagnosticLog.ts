@@ -5,6 +5,8 @@ export interface DiagnosticEntry {
   details: Record<string, string | number | boolean | null>;
 }
 
+import { getPlaybackMetrics } from "./playbackMetrics";
+
 const STORAGE_KEY = "layam-diagnostic-log-v1";
 const MAX_ENTRIES = 100;
 const UPDATE_EVENT = "layam:diagnostics-updated";
@@ -73,7 +75,7 @@ export function subscribeDiagnosticLog(listener: () => void): () => void {
 }
 
 export function downloadDiagnosticLog(): void {
-  const blob = new Blob([JSON.stringify({ format: 1, entries: getDiagnosticLog() }, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify({ format: 2, entries: getDiagnosticLog(), playbackMetrics: getPlaybackMetrics() }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;

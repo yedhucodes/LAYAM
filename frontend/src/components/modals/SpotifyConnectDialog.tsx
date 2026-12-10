@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { CheckCircle2, Link2, Radio, Sparkles, X } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
@@ -25,7 +26,15 @@ export function SpotifyConnectDialog({ open, onClose }: SpotifyConnectDialogProp
     setSpotifyClientId,
     setRouteSpotifyViaYoutube,
     disconnectSpotify,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    spotifyConnected: s.spotifyConnected,
+    spotifyUser: s.spotifyUser,
+    spotifyClientId: s.spotifyClientId,
+    routeSpotifyViaYoutube: s.routeSpotifyViaYoutube,
+    setSpotifyClientId: s.setSpotifyClientId,
+    setRouteSpotifyViaYoutube: s.setRouteSpotifyViaYoutube,
+    disconnectSpotify: s.disconnectSpotify,
+  })));
 
   const [clientIdInput, setClientIdInput] = useState(spotifyClientId);
   const [playlistUrl, setPlaylistUrl] = useState("");

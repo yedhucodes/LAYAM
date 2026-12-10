@@ -252,6 +252,24 @@ function mimeFromExt(filePath: string): string {
   return "audio/mp4";
 }
 
+function mimeFromAudioChunk(chunk: Buffer): string {
+  if (chunk.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) return "audio/webm";
+  if (chunk.length >= 8 && chunk.toString("ascii", 4, 8) === "ftyp") return "audio/mp4";
+  if (chunk.subarray(0, 3).toString("ascii") === "ID3") return "audio/mpeg";
+  return "audio/webm";
+}
+
+function parseSingleRange(header: string | string[] | undefined, total: number): { start: number; end: number } | null | undefined {
+  if (header === undefined) return undefined;
+  if (typeof header !== "string" || total <= 0) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match || (!match[1] && !match[2])) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= total || end < start) return null;
+  return { start, end };
+}
+
 function findCachedAudioFile(safeId: string): string | null {
   if (!safeId) return null;
   if (!audioFileIndexInitialized) {
@@ -1510,15 +1528,14 @@ function ytAudioResolverPlugin(): Plugin {
                 res.setHeader("Accept-Ranges", "bytes");
                 res.setHeader("Content-Type", "video/mp4");
                 if (rawRange) {
-                  const [startStr, endStr] = rawRange.replace(/bytes=/, "").split("-");
-                  const start = parseInt(startStr, 10) || 0;
-                  const end = endStr ? Math.min(parseInt(endStr, 10), total - 1) : total - 1;
-                  if (start >= total || start > end) {
+                  const range = parseSingleRange(rawRange, total);
+                  if (!range) {
                     res.statusCode = 416;
                     res.setHeader("Content-Range", `bytes */${total}`);
                     res.end();
                     return;
                   }
+                  const { start, end } = range;
                   res.statusCode = 206;
                   res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
                   res.setHeader("Content-Length", String(end - start + 1));
@@ -1625,45 +1642,49 @@ function ytAudioResolverPlugin(): Plugin {
                 }
               }
 
-              const bin = resolveYtDlpBin();
-              const proc = spawn(bin, [
-                "--js-runtimes",
-                "node",
-                "-f",
-                "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-                "--no-playlist",
-                "-o",
-                "-",
-                `https://www.youtube.com/watch?v=${safeId}`,
-              ]);
-              let receivedAudio = false;
-              proc.stdout.once("data", (chunk: Buffer) => {
-                receivedAudio = true;
-                res.statusCode = 200;
-                res.setHeader("Content-Type", "audio/webm");
-                res.write(chunk);
-                proc.stdout.pipe(res);
-              });
-              res.on("close", () => {
-                try {
-                  proc.kill();
-                } catch {
-                  // Ignore
-                }
-              });
-              proc.on("error", () => {
-                if (!res.headersSent) {
-                  res.statusCode = 502;
-                  res.end("Audio stream failed");
-                }
-              });
-              proc.on("close", (code) => {
-                if (!receivedAudio && !res.writableEnded) {
-                  res.statusCode = 502;
-                  res.end(`Audio source failed (${code ?? "unknown"})`);
-                }
-              });
-              return;
+              // A nonzero seek must retain its byte range. If the upstream range
+              // proxy failed, fall through to the completed cache below.
+              if (!rawRange || String(rawRange).startsWith("bytes=0-")) {
+                const bin = resolveYtDlpBin();
+                const proc = spawn(bin, [
+                  "--js-runtimes",
+                  "node",
+                  "-f",
+                  "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+                  "--no-playlist",
+                  "-o",
+                  "-",
+                  `https://www.youtube.com/watch?v=${safeId}`,
+                ]);
+                let receivedAudio = false;
+                proc.stdout.once("data", (chunk: Buffer) => {
+                  receivedAudio = true;
+                  res.statusCode = 200;
+                  res.setHeader("Content-Type", mimeFromAudioChunk(chunk));
+                  res.write(chunk);
+                  proc.stdout.pipe(res);
+                });
+                res.on("close", () => {
+                  try {
+                    proc.kill();
+                  } catch {
+                    // Ignore
+                  }
+                });
+                proc.on("error", () => {
+                  if (!res.headersSent) {
+                    res.statusCode = 502;
+                    res.end("Audio stream failed");
+                  }
+                });
+                proc.on("close", (code) => {
+                  if (!receivedAudio && !res.writableEnded) {
+                    res.statusCode = 502;
+                    res.end(`Audio source failed (${code ?? "unknown"})`);
+                  }
+                });
+                return;
+              }
             }
           }
 
@@ -1687,9 +1708,14 @@ function ytAudioResolverPlugin(): Plugin {
           res.setHeader("Accept-Ranges", "bytes");
 
           if (rawRange) {
-            const m = String(rawRange).match(/bytes=(\d+)-(\d*)/);
-            const start = m ? Number(m[1]) : 0;
-            const end = m?.[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+            const range = parseSingleRange(rawRange, total);
+            if (!range) {
+              res.statusCode = 416;
+              res.setHeader("Content-Range", `bytes */${total}`);
+              res.end();
+              return;
+            }
+            const { start, end } = range;
             res.statusCode = 206;
             res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
             res.setHeader("Content-Length", String(end - start + 1));

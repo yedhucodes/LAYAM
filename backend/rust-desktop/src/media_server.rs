@@ -174,6 +174,24 @@ fn mime_from_ext(p: &PathBuf) -> &'static str {
     }
 }
 
+fn audio_mime_from_bytes<'a>(bytes: &[u8], fallback: &'a str) -> &'a str {
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) { return "audio/webm" }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" { return "audio/mp4" }
+    if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xff, 0xfb]) { return "audio/mpeg" }
+    fallback
+}
+
+fn mime_from_file(path: &PathBuf) -> &'static str {
+    let mut magic = [0u8; 12];
+    if let Ok(mut file) = std::fs::File::open(path) {
+        use std::io::Read;
+        if let Ok(n) = file.read(&mut magic) {
+            return audio_mime_from_bytes(&magic[..n], mime_from_ext(path));
+        }
+    }
+    mime_from_ext(path)
+}
+
 fn parse_query(raw: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     for pair in raw.split('&') {
@@ -242,21 +260,20 @@ async fn serve_file_with_range(
     let Ok(meta) = file.metadata().await else { return };
     let total = meta.len();
 
-    let (start, end, is_partial) = if let Some(rh) = range_header {
-        if let Some(spec) = rh.strip_prefix("bytes=") {
-            let parts: Vec<&str> = spec.split('-').collect();
-            let s = parts.first().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let e = parts
-                .get(1)
-                .and_then(|v| if v.is_empty() { None } else { v.parse::<u64>().ok() })
-                .map(|v| v.min(total.saturating_sub(1)))
-                .unwrap_or_else(|| total.saturating_sub(1));
-            (s, e.max(s), true)
-        } else {
-            (0, total.saturating_sub(1), false)
+    let (start, end, is_partial) = match parse_byte_range(range_header, total) {
+        Ok(Some((start, end))) => (start, end, true),
+        Ok(None) => (0, total.saturating_sub(1), false),
+        Err(()) => {
+            let header = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                 Content-Range: bytes */{total}\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            return;
         }
-    } else {
-        (0, total.saturating_sub(1), false)
     };
 
     let len = if total == 0 { 0 } else { end - start + 1 };
@@ -301,6 +318,26 @@ async fn serve_file_with_range(
             }
         }
     }
+}
+
+fn parse_byte_range(header: Option<&str>, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(header) = header else { return Ok(None) };
+    let Some(spec) = header.strip_prefix("bytes=") else { return Err(()) };
+    if total == 0 || spec.contains(',') { return Err(()) }
+    let Some((start_text, end_text)) = spec.split_once('-') else { return Err(()) };
+    if start_text.is_empty() {
+        let suffix = end_text.parse::<u64>().map_err(|_| ())?;
+        if suffix == 0 { return Err(()) }
+        return Ok(Some((total.saturating_sub(suffix), total - 1)));
+    }
+    let start = start_text.parse::<u64>().map_err(|_| ())?;
+    let end = if end_text.is_empty() {
+        total - 1
+    } else {
+        end_text.parse::<u64>().map_err(|_| ())?.min(total - 1)
+    };
+    if start >= total || end < start { return Err(()) }
+    Ok(Some((start, end)))
 }
 
 async fn yt_search_tracks(
@@ -711,7 +748,7 @@ async fn handle_connection(mut stream: TcpStream) {
             } else {
                 let fmt = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio";
                 if let Some(cached) = find_cached_audio(&safe_id) {
-                    let mime = mime_from_ext(&cached);
+                    let mime = mime_from_file(&cached);
                     serve_file_with_range(&mut stream, &cached, mime, range_header.as_deref()).await;
                     return;
                 }
@@ -724,9 +761,14 @@ async fn handle_connection(mut stream: TcpStream) {
                     stream_yt_dlp_stdout(&mut stream, &safe_id, fmt, "audio/webm").await;
                     return;
                 }
+                if let Some(range) = range_header.as_deref() {
+                    if proxy_direct_audio_range(&mut stream, &safe_id, range).await {
+                        return;
+                    }
+                }
                 let audio_path = cache_dir().join(format!("{safe_id}.webm"));
                 if download_to_disk(&safe_id, fmt, &audio_path).await {
-                    serve_file_with_range(&mut stream, &audio_path, "audio/webm", range_header.as_deref()).await;
+                    serve_file_with_range(&mut stream, &audio_path, mime_from_file(&audio_path), range_header.as_deref()).await;
                     return;
                 }
             }
@@ -871,9 +913,17 @@ async fn stream_yt_dlp_stdout(
         return;
     };
 
+    let mut buf = vec![0u8; 32 * 1024];
+    let first_read = stdout.read(&mut buf).await.unwrap_or(0);
+    if first_read == 0 {
+        let _ = child.kill().await;
+        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let detected_type = audio_mime_from_bytes(&buf[..first_read], content_type);
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
-         Content-Type: {content_type}\r\n\
+         Content-Type: {detected_type}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n\r\n"
     );
@@ -882,7 +932,10 @@ async fn stream_yt_dlp_stdout(
         return;
     }
 
-    let mut buf = vec![0u8; 32 * 1024];
+    if stream.write_all(&buf[..first_read]).await.is_err() {
+        let _ = child.kill().await;
+        return;
+    }
     loop {
         match stdout.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -894,6 +947,62 @@ async fn stream_yt_dlp_stdout(
         }
     }
     let _ = child.kill().await;
+}
+
+async fn proxy_direct_audio_range(stream: &mut TcpStream, safe_id: &str, range: &str) -> bool {
+    let mut cmd = yt_dlp_async_command();
+    cmd.args([
+        "--js-runtimes", "node", "-J", "-f",
+        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+        "--no-playlist", &format!("https://www.youtube.com/watch?v={safe_id}"),
+    ]).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
+        return false;
+    };
+    if !output.status.success() { return false }
+    let Ok(info) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return false;
+    };
+    let Some(url) = info.get("url").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    if !url.starts_with("https://") { return false }
+    let Ok(client) = reqwest::Client::builder().connect_timeout(Duration::from_secs(8)).build() else {
+        return false;
+    };
+    let mut request = client.get(url).header(reqwest::header::RANGE, range);
+    if let Some(headers) = info.get("http_headers").and_then(|value| value.as_object()) {
+        for name in ["User-Agent", "Referer", "Origin"] {
+            if let Some(value) = headers.get(name).and_then(|value| value.as_str()) {
+                request = request.header(name, value);
+            }
+        }
+    }
+    let Ok(mut response) = request.send().await else { return false };
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT ||
+        !response.headers().contains_key(reqwest::header::CONTENT_RANGE) {
+        return false;
+    }
+    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok()).unwrap_or("audio/webm");
+    let content_range = response.headers().get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok()).unwrap_or("");
+    let content_length = response.headers().get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok());
+    let mut header = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\n\
+         Content-Range: {content_range}\r\nAccept-Ranges: bytes\r\n\
+         Access-Control-Allow-Origin: *\r\nConnection: close\r\n"
+    );
+    if let Some(length) = content_length {
+        header.push_str(&format!("Content-Length: {length}\r\n"));
+    }
+    header.push_str("\r\n");
+    if stream.write_all(header.as_bytes()).await.is_err() { return true }
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if stream.write_all(&chunk).await.is_err() { break }
+    }
+    true
 }
 
 async fn stream_fast_start_video(stream: &mut TcpStream, safe_id: &str, format: &str) {
@@ -1009,6 +1118,22 @@ pub async fn start_media_server() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_ranges_handle_seeks_suffixes_and_out_of_bounds_requests() {
+        assert_eq!(parse_byte_range(Some("bytes=250-"), 1000), Ok(Some((250, 999))));
+        assert_eq!(parse_byte_range(Some("bytes=250-400"), 1000), Ok(Some((250, 400))));
+        assert_eq!(parse_byte_range(Some("bytes=-100"), 1000), Ok(Some((900, 999))));
+        assert_eq!(parse_byte_range(Some("bytes=1000-"), 1000), Err(()));
+        assert_eq!(parse_byte_range(Some("bytes=400-250"), 1000), Err(()));
+        assert_eq!(parse_byte_range(Some("bytes=0-"), 0), Err(()));
+    }
+
+    #[test]
+    fn audio_mime_uses_container_bytes_when_the_cache_extension_is_wrong() {
+        assert_eq!(audio_mime_from_bytes(b"\x1a\x45\xdf\xa3data", "audio/mp4"), "audio/webm");
+        assert_eq!(audio_mime_from_bytes(b"\0\0\0\x18ftypisom", "audio/webm"), "audio/mp4");
+    }
 
     #[test]
     fn ttl_cache_hits_expires_and_respects_bounds() {

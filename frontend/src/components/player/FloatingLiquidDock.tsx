@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import {
   Film,
   Heart,
@@ -71,7 +72,6 @@ export function FloatingLiquidDock({
     ambientSettings,
     ambientEdgeColors,
     extractedPalette,
-    routeSpotifyViaYoutube,
     routingStatus,
     streamDurationSec,
     togglePlay,
@@ -91,7 +91,45 @@ export function FloatingLiquidDock({
     setRightPanelTab,
     switchToVideoMode,
     switchToAudioMode,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    currentTrack: s.currentTrack,
+    isPlaying: s.isPlaying,
+    positionSec: s.positionSec,
+    volume: s.volume,
+    muted: s.muted,
+    shuffle: s.shuffle,
+    repeatMode: s.repeatMode,
+    playbackRate: s.playbackRate,
+    sleepTimerMode: s.sleepTimerMode,
+    sleepTimerEndsAt: s.sleepTimerEndsAt,
+    wasapiExclusive: s.wasapiExclusive,
+    activeView: s.activeView,
+    rightPanelOpen: s.rightPanelOpen,
+    rightPanelTab: s.rightPanelTab,
+    mediaMode: s.mediaMode,
+    ambientSettings: s.ambientSettings,
+    ambientEdgeColors: s.ambientEdgeColors,
+    extractedPalette: s.extractedPalette,
+    routingStatus: s.routingStatus,
+    streamDurationSec: s.streamDurationSec,
+    togglePlay: s.togglePlay,
+    nextTrack: s.nextTrack,
+    prevTrack: s.prevTrack,
+    seek: s.seek,
+    setVolume: s.setVolume,
+    toggleMute: s.toggleMute,
+    toggleShuffle: s.toggleShuffle,
+    cycleRepeat: s.cycleRepeat,
+    toggleLike: s.toggleLike,
+    setPlaybackRate: s.setPlaybackRate,
+    setSleepTimer: s.setSleepTimer,
+    clearSleepTimer: s.clearSleepTimer,
+    setActiveView: s.setActiveView,
+    setRightPanelOpen: s.setRightPanelOpen,
+    setRightPanelTab: s.setRightPanelTab,
+    switchToVideoMode: s.switchToVideoMode,
+    switchToAudioMode: s.switchToAudioMode,
+  })));
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -106,17 +144,15 @@ export function FloatingLiquidDock({
   const { quality, source } = currentTrack;
   const hasTrack =
     currentTrack.id !== "empty-idle" && Boolean(currentTrack.sourceUri);
-  const qualityLabel = quality.lossless
+  const qualityLabel = source === "local" && quality.lossless
     ? `${quality.codec} ${quality.bitDepth ?? 16}b/${(
         quality.sampleRateHz / 1000
       ).toFixed(0)}k${wasapiExclusive ? " • WASAPI" : ""}`
-    : source === "spotify" && routeSpotifyViaYoutube
-    ? routingStatus === "resolving"
-      ? "SPOTIFY → RESOLVING YT..."
-      : "SPOTIFY → YT AD-FREE"
-    : `${quality.codec} ${quality.bitrateKbps ?? 320}k • ${
-        source === "youtube" ? "AD-FREE" : "SPOTIFY"
-      }`;
+    : source === "local"
+    ? `${quality.codec}${quality.bitrateKbps ? ` • ${quality.bitrateKbps} kbps` : ""}`
+    : routingStatus === "resolving"
+    ? "Loading audio…"
+    : "Streaming audio";
 
   const [dockC1, dockC2, dockC3] =
     mediaMode === "video" && ambientSettings.enabled

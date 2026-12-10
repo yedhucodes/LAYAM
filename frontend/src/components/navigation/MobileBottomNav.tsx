@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { Film, Home, Library, LogIn, Settings, User } from "lucide-react";
 import { motion } from "motion/react";
 import { usePlayerStore } from "../../store/playerStore";
@@ -7,7 +8,11 @@ interface MobileBottomNavProps {
 }
 
 export function MobileBottomNav({ onOpenAuth }: MobileBottomNavProps) {
-  const { activeView, authUser, setActiveView } = usePlayerStore();
+  const { activeView, authUser, setActiveView } = usePlayerStore(useShallow((s) => ({
+    activeView: s.activeView,
+    authUser: s.authUser,
+    setActiveView: s.setActiveView,
+  })));
 
   const items = [
     { id: "home" as const, label: "Home", icon: Home },

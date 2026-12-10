@@ -132,6 +132,7 @@ describe("playerStore", () => {
   it("advances nextTrack() using genre-ranked recommendations and records history", () => {
     const store = usePlayerStore.getState();
     store.playTrack(SAMPLE_TRACK);
+    usePlayerStore.setState({ queue: [SAMPLE_TRACK] });
     store.toggleGenre("malayalam");
 
     const recTrack = {

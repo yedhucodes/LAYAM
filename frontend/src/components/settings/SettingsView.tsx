@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { downloadSyncRecovery } from "../../services/cloud/cloudSync";
 import {
   CheckCircle2,
@@ -24,6 +25,7 @@ import {
 } from "../../services/discordRpc";
 import { EQ_PRESETS, usePlayerStore } from "../../store/playerStore";
 import { clearDiagnosticLog, downloadDiagnosticLog, getDiagnosticLog, subscribeDiagnosticLog } from "../../services/diagnosticLog";
+import { clearPlaybackMetrics, getPlaybackMetrics, subscribePlaybackMetrics } from "../../services/playbackMetrics";
 import { SleepTimerMode, VideoQualityOption } from "../../types/music";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
 import { RollingNumber } from "../glass/RollingNumber";
@@ -105,14 +107,51 @@ export function SettingsView({
     setVideoQuality,
     ambientSettings,
     setAmbientSettings,
-  } = usePlayerStore();
+  } = usePlayerStore(useShallow((s) => ({
+    cloudSyncStatus: s.cloudSyncStatus,
+    authUser: s.authUser,
+    logout: s.logout,
+    spotifyConnected: s.spotifyConnected,
+    spotifyUser: s.spotifyUser,
+    spotifyClientId: s.spotifyClientId,
+    routeSpotifyViaYoutube: s.routeSpotifyViaYoutube,
+    setRouteSpotifyViaYoutube: s.setRouteSpotifyViaYoutube,
+    disconnectSpotify: s.disconnectSpotify,
+    discordRpcEnabled: s.discordRpcEnabled,
+    discordClientId: s.discordClientId,
+    setDiscordRpcEnabled: s.setDiscordRpcEnabled,
+    setDiscordClientId: s.setDiscordClientId,
+    currentTrack: s.currentTrack,
+    isPlaying: s.isPlaying,
+    mediaMode: s.mediaMode,
+    autoplayEnabled: s.autoplayEnabled,
+    setAutoplayEnabled: s.setAutoplayEnabled,
+    wasapiExclusive: s.wasapiExclusive,
+    setWasapiExclusive: s.setWasapiExclusive,
+    crossfadeSec: s.crossfadeSec,
+    setCrossfadeSec: s.setCrossfadeSec,
+    playbackRate: s.playbackRate,
+    setPlaybackRate: s.setPlaybackRate,
+    sleepTimerMode: s.sleepTimerMode,
+    sleepTimerEndsAt: s.sleepTimerEndsAt,
+    setSleepTimer: s.setSleepTimer,
+    clearSleepTimer: s.clearSleepTimer,
+    eqPresetName: s.eqPresetName,
+    applyEqPreset: s.applyEqPreset,
+    videoQuality: s.videoQuality,
+    setVideoQuality: s.setVideoQuality,
+    ambientSettings: s.ambientSettings,
+    setAmbientSettings: s.setAmbientSettings,
+  })));
 
   const [rpcTestStatus, setRpcTestStatus] = useState<string | null>(null);
   const [testingRpc, setTestingRpc] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [diagnostics, setDiagnostics] = useState(getDiagnosticLog);
+  const [playbackMetrics, setPlaybackMetrics] = useState(getPlaybackMetrics);
 
   useEffect(() => subscribeDiagnosticLog(() => setDiagnostics(getDiagnosticLog())), []);
+  useEffect(() => subscribePlaybackMetrics(() => setPlaybackMetrics(getPlaybackMetrics())), []);
 
   useEffect(() => {
     if (!sleepTimerEndsAt) return;
@@ -266,17 +305,25 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-white">Diagnostic log</h3>
-            <p className="text-xs text-zinc-400 mt-1">Recent app and playback errors stay on this device. Export the log when reporting a problem.</p>
+            <p className="text-xs text-zinc-400 mt-1">Recent errors and playback timings stay on this device. Export them when reporting a problem.</p>
           </div>
           <div className="flex gap-2">
-            <LiquidGlassButton variant="pill" onClick={downloadDiagnosticLog} disabled={diagnostics.length === 0}>
+            <LiquidGlassButton variant="pill" onClick={downloadDiagnosticLog} disabled={diagnostics.length === 0 && playbackMetrics.length === 0}>
               <Download className="h-3.5 w-3.5" /> Download log
             </LiquidGlassButton>
-            <LiquidGlassButton variant="ghost" onClick={clearDiagnosticLog} disabled={diagnostics.length === 0}>
+            <LiquidGlassButton variant="ghost" onClick={() => { clearDiagnosticLog(); clearPlaybackMetrics(); }} disabled={diagnostics.length === 0 && playbackMetrics.length === 0}>
               <Trash2 className="h-3.5 w-3.5" /> Clear
             </LiquidGlassButton>
           </div>
         </div>
+        {playbackMetrics.length > 0 && (
+          <p className="text-xs text-zinc-300">
+            Last start: {playbackMetrics[playbackMetrics.length - 1].playEventMs} ms
+            {playbackMetrics[playbackMetrics.length - 1].rebufferMs !== null
+              ? ` · last buffering: ${playbackMetrics[playbackMetrics.length - 1].rebufferMs} ms`
+              : ""}
+          </p>
+        )}
         {diagnostics.length === 0 ? (
           <p className="text-xs text-zinc-400">No errors recorded.</p>
         ) : (

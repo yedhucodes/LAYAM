@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { createPlayerStorage } from "./playerStorage";
+import { selectUpcomingTrack } from "../services/playbackQueue";
 import {
   PlayHistoryEntry,
   rankRecommendations,
@@ -258,7 +259,7 @@ export const usePlayerStore = create<PlayerStore>()(
       muted: false,
       shuffle: false,
       repeatMode: "off",
-      crossfadeSec: 3,
+      crossfadeSec: 0,
       wasapiExclusive: true,
       activeDeviceId: "wasapi-default",
       devices: [
@@ -654,36 +655,21 @@ export const usePlayerStore = create<PlayerStore>()(
           ].slice(0, 50);
         }
 
-        const idx = queue.findIndex((t) => t.id === currentTrack.id);
-        const recentIds = new Set(nextHistory.slice(0, 12).map((h) => h.trackId));
-        recentIds.add(currentTrack.id);
+        let chosenTrack = selectUpcomingTrack({
+          queue,
+          currentTrack,
+          shuffle,
+          autoplayEnabled,
+          recommendedTracks,
+          queueMode,
+          repeatMode,
+          autoAdvance: Boolean(opts?.autoAdvance),
+          recentTrackIds: nextHistory.slice(0, 12).map((entry) => entry.trackId),
+        });
 
-        let chosenTrack: Track | undefined;
-        let nextQueueMode = queueMode;
-
-        // If in Song Radio and there are still upcoming radio tracks, advance through them first
-        if (queueMode === "radio" && !shuffle && idx !== -1 && idx + 1 < queue.length) {
-          chosenTrack = queue[idx + 1];
-        } else if (autoplayEnabled && !shuffle && recommendedTracks.length > 0) {
-          const recPick = recommendedTracks.find(
-            (r) => !recentIds.has(r.track.id)
-          );
-          if (recPick) {
-            chosenTrack = recPick.track;
-            nextQueueMode = "recommended";
-          }
-        }
-
-        if (!chosenTrack && queue.length > 0) {
-          if (shuffle && queue.length > 1) {
-            const pool = queue
-              .map((_, i) => i)
-              .filter((i) => i !== idx);
-            chosenTrack = queue[pool[Math.floor(Math.random() * pool.length)]];
-          } else {
-            const nextIdx = (idx + 1) % queue.length;
-            chosenTrack = queue[nextIdx];
-          }
+        if (!chosenTrack && opts?.autoAdvance) {
+          set({ isPlaying: false });
+          return;
         }
 
         // Prevent manual skip from restarting the exact same song if other tracks exist
@@ -730,7 +716,7 @@ export const usePlayerStore = create<PlayerStore>()(
           audioDurationSec: null,
           videoDurationSec: null,
           routingStatus: "idle",
-          queueMode: nextQueueMode,
+          queueMode,
           playHistory: nextHistory,
           artistWeights: nextWeights,
           recommendedTracks: reRanked,

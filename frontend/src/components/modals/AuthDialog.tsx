@@ -3,6 +3,7 @@ import { recordDiagnostic } from "../../services/diagnosticLog";
 import { LogOut, Radio, UserCheck, X } from "lucide-react";
 import { motion } from "motion/react";
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { usePlayerStore } from "../../store/playerStore";
 import { LiquidGlassButton } from "../glass/LiquidGlassButton";
 import { CelebrationBurst } from "../glass/MotionPrimitives";
@@ -15,7 +16,11 @@ interface AuthDialogProps {
 
 export function AuthDialog({ open, onClose, onOpenSpotify }: AuthDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const { authUser, setAuthSession, logout } = usePlayerStore();
+  const { authUser, setAuthSession, logout } = usePlayerStore(useShallow((s) => ({
+    authUser: s.authUser,
+    setAuthSession: s.setAuthSession,
+    logout: s.logout,
+  })));
 
   const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
