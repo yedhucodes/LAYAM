@@ -71,18 +71,20 @@ void main() {
   vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
 
   float t = u_time * 0.14;
-  float energy = 0.25 + u_bass * 0.55;
+  float drive = min(1.0, u_bass * 2.8);
+  float kick = u_beat;
+  // The whole color field breathes with bass; detected beats give it a sharper push.
+  p *= 1.0 - drive * 0.06 - kick * 0.11;
+  float energy = 0.25 + drive * 0.28 + kick * 0.16;
 
-  // A bass onset briefly shifts the fluid field and separates its color channels.
-  vec2 beatShift = vec2(u_beat * 0.12, -u_beat * 0.09);
+  vec2 beatShift = vec2(kick * 0.26, -kick * 0.19);
   float q = fbm(p * 1.4 + vec2(t, -t * 0.6) + beatShift);
   float r = fbm(p * 1.8 + q * 1.3 + vec2(-t * 0.5, t * 0.8) - beatShift);
 
   float blob1 = smoothstep(0.75, 0.05, length(p - vec2(-0.35 + sin(t) * 0.18, 0.22 + cos(t * 0.8) * 0.15) - beatShift));
   float blob2 = smoothstep(0.85, 0.08, length(p - vec2(0.42 + cos(t * 0.7) * 0.16, -0.25 + sin(t * 0.9) * 0.14) + beatShift));
 
-  // Chromatic prism caustics (subtle RGB dispersion offset)
-  float dispersion = 0.025 + u_beat * 0.018;
+  float dispersion = 0.025 + kick * 0.045;
   float cR = pow(max(0.0, 1.0 - abs(q - r + dispersion) * 3.1), 3.0) * energy;
   float cG = pow(max(0.0, 1.0 - abs(q - r) * 3.1), 3.0) * energy;
   float cB = pow(max(0.0, 1.0 - abs(q - r - dispersion) * 3.1), 3.0) * energy;
@@ -90,8 +92,8 @@ void main() {
 
   vec3 base = vec3(0.02, 0.024, 0.04);
   vec3 col = base;
-  col += u_c1 * blob1 * (0.42 + u_bass * 0.28) * u_intensity;
-  col += u_c2 * blob2 * (0.38 + u_bass * 0.24) * u_intensity;
+  col += u_c1 * blob1 * (0.42 + drive * 0.18 + kick * 0.18) * u_intensity;
+  col += u_c2 * blob2 * (0.38 + drive * 0.15 + kick * 0.16) * u_intensity;
   col += u_c3 * smoothstep(1.25, 0.1, length(p - vec2(0.0, -0.15))) * 0.24 * u_intensity;
   col += chromaticCaustic * u_intensity;
 
@@ -221,7 +223,7 @@ export function FluidShaderCanvas({
       const targetBass = reducedMotion || !playing ? 0 : liveBass;
 
       timeAcc += reducedMotion || !playing ? 0 : dt;
-      smoothedBass += (targetBass - smoothedBass) * (1 - Math.exp(-dt * 9));
+      smoothedBass += (targetBass - smoothedBass) * (1 - Math.exp(-dt * 16));
       if (reducedMotion || !playing || source !== previousSource) {
         beatState = createBeatPulseState();
       } else {

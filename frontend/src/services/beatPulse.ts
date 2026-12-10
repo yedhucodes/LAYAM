@@ -21,15 +21,15 @@ export function advanceBeatPulse(
   const baseline = state.baseline + (level - state.baseline) * (1 - Math.exp(-elapsed * 2));
   const rise = level - state.previousEnergy;
   const onset = level - baseline;
-  const isBeat = level > 0.08 && rise > 0.012 &&
-    onset > Math.max(0.035, baseline * 0.18) && now - state.lastBeatAt >= 180;
+  const isBeat = level > 0.055 && rise > 0.009 &&
+    onset > Math.max(0.025, baseline * 0.15) && now - state.lastBeatAt >= 180;
 
   return {
     baseline,
     previousEnergy: level,
     pulse: isBeat
-      ? Math.min(1, 0.18 + onset * 3.2)
-      : state.pulse * Math.exp(-elapsed * 8),
+      ? Math.min(1, 0.25 + onset * 4)
+      : state.pulse * Math.exp(-elapsed * 6),
     lastBeatAt: isBeat ? now : state.lastBeatAt,
   };
 }
