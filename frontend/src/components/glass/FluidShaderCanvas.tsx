@@ -1,10 +1,10 @@
 import { useEffect, useRef } from "react";
 import { getLiveBassEnergy } from "../../services/webAudioDsp";
 import { getLiveVideoBassEnergy } from "../../services/videoAudioEnergy";
+import { advanceBeatPulse, createBeatPulseState } from "../../services/beatPulse";
 
 interface FluidShaderCanvasProps {
   colors: [string, string, string];
-  bassEnergy?: number;
   audioSource?: "audio" | "video";
   isPlaying: boolean;
   intensity?: number;
@@ -32,6 +32,7 @@ out vec4 outColor;
 
 uniform float u_time;
 uniform float u_bass;
+uniform float u_beat;
 uniform float u_intensity;
 uniform vec3 u_c1;
 uniform vec3 u_c2;
@@ -72,16 +73,19 @@ void main() {
   float t = u_time * 0.14;
   float energy = 0.25 + u_bass * 0.55;
 
-  float q = fbm(p * 1.4 + vec2(t, -t * 0.6));
-  float r = fbm(p * 1.8 + q * 1.3 + vec2(-t * 0.5, t * 0.8));
+  // A bass onset briefly shifts the fluid field and separates its color channels.
+  vec2 beatShift = vec2(u_beat * 0.12, -u_beat * 0.09);
+  float q = fbm(p * 1.4 + vec2(t, -t * 0.6) + beatShift);
+  float r = fbm(p * 1.8 + q * 1.3 + vec2(-t * 0.5, t * 0.8) - beatShift);
 
-  float blob1 = smoothstep(0.75, 0.05, length(p - vec2(-0.35 + sin(t) * 0.18, 0.22 + cos(t * 0.8) * 0.15)));
-  float blob2 = smoothstep(0.85, 0.08, length(p - vec2(0.42 + cos(t * 0.7) * 0.16, -0.25 + sin(t * 0.9) * 0.14)));
+  float blob1 = smoothstep(0.75, 0.05, length(p - vec2(-0.35 + sin(t) * 0.18, 0.22 + cos(t * 0.8) * 0.15) - beatShift));
+  float blob2 = smoothstep(0.85, 0.08, length(p - vec2(0.42 + cos(t * 0.7) * 0.16, -0.25 + sin(t * 0.9) * 0.14) + beatShift));
 
   // Chromatic prism caustics (subtle RGB dispersion offset)
-  float cR = pow(max(0.0, 1.0 - abs(q - r + 0.025) * 3.1), 3.0) * energy;
+  float dispersion = 0.025 + u_beat * 0.018;
+  float cR = pow(max(0.0, 1.0 - abs(q - r + dispersion) * 3.1), 3.0) * energy;
   float cG = pow(max(0.0, 1.0 - abs(q - r) * 3.1), 3.0) * energy;
-  float cB = pow(max(0.0, 1.0 - abs(q - r - 0.025) * 3.1), 3.0) * energy;
+  float cB = pow(max(0.0, 1.0 - abs(q - r - dispersion) * 3.1), 3.0) * energy;
   vec3 chromaticCaustic = vec3(cR, cG, cB) * (u_c3 * 0.45 + vec3(0.18, 0.24, 0.36));
 
   vec3 base = vec3(0.02, 0.024, 0.04);
@@ -100,14 +104,13 @@ void main() {
 
 export function FluidShaderCanvas({
   colors,
-  bassEnergy,
   audioSource = "audio",
   isPlaying,
   intensity = 0.85,
 }: FluidShaderCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stateRef = useRef({ colors, bassEnergy, audioSource, isPlaying, intensity });
-  stateRef.current = { colors, bassEnergy, audioSource, isPlaying, intensity };
+  const stateRef = useRef({ colors, audioSource, isPlaying, intensity });
+  stateRef.current = { colors, audioSource, isPlaying, intensity };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -147,6 +150,7 @@ export function FluidShaderCanvas({
 
     const uTime = gl.getUniformLocation(prog, "u_time");
     const uBass = gl.getUniformLocation(prog, "u_bass");
+    const uBeat = gl.getUniformLocation(prog, "u_beat");
     const uIntensity = gl.getUniformLocation(prog, "u_intensity");
     const uC1 = gl.getUniformLocation(prog, "u_c1");
     const uC2 = gl.getUniformLocation(prog, "u_c2");
@@ -162,6 +166,8 @@ export function FluidShaderCanvas({
       (navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4);
     const frameMs = reducedMotion ? 250 : lowPower ? 1000 / 30 : 0;
     let smoothedBass = 0;
+    let beatState = createBeatPulseState();
+    let previousSource = stateRef.current.audioSource;
     let curC1 = hexToRgbNorm(stateRef.current.colors[0]);
     let curC2 = hexToRgbNorm(stateRef.current.colors[1]);
     let curC3 = hexToRgbNorm(stateRef.current.colors[2]);
@@ -204,7 +210,6 @@ export function FluidShaderCanvas({
       last = now;
       const {
         colors: c,
-        bassEnergy: b,
         audioSource: source,
         isPlaying: playing,
         intensity: inten,
@@ -213,16 +218,16 @@ export function FluidShaderCanvas({
       const liveBass = playing
         ? source === "video" ? getLiveVideoBassEnergy() : getLiveBassEnergy()
         : 0;
-      const targetBass = reducedMotion || !playing
-        ? 0
-        : liveBass > 0
-        ? liveBass
-        : typeof b === "number"
-        ? b
-        : 0;
+      const targetBass = reducedMotion || !playing ? 0 : liveBass;
 
       timeAcc += reducedMotion || !playing ? 0 : dt;
-      smoothedBass += (targetBass - smoothedBass) * 0.12;
+      smoothedBass += (targetBass - smoothedBass) * (1 - Math.exp(-dt * 9));
+      if (reducedMotion || !playing || source !== previousSource) {
+        beatState = createBeatPulseState();
+      } else {
+        beatState = advanceBeatPulse(beatState, targetBass, dt, now);
+      }
+      previousSource = source;
 
       const colorSmooth = 1 - Math.exp(-dt * 3.5);
       curC1 = lerp3(curC1, hexToRgbNorm(c[0]), colorSmooth);
@@ -231,6 +236,7 @@ export function FluidShaderCanvas({
 
       gl.uniform1f(uTime, timeAcc);
       gl.uniform1f(uBass, smoothedBass);
+      gl.uniform1f(uBeat, beatState.pulse);
       gl.uniform1f(uIntensity, inten);
       gl.uniform3f(uC1, curC1[0], curC1[1], curC1[2]);
       gl.uniform3f(uC2, curC2[0], curC2[1], curC2[2]);

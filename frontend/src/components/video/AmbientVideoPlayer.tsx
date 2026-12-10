@@ -214,12 +214,10 @@ export function AmbientVideoPlayer() {
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (ambientSettings.enabled && !video.paused) {
+    if (!video.paused) {
       attachVideoAudioAnalysis(video);
-    } else if (!ambientSettings.enabled) {
-      detachVideoAudioAnalysis(video);
     }
-  }, [ambientSettings.enabled, streamUrl]);
+  }, [streamUrl]);
 
   // Sync manual seeks (e.g. bottom dock scrubber or lyrics tap) into <video>
   useEffect(() => {
@@ -594,7 +592,7 @@ export function AmbientVideoPlayer() {
           onCanPlayThrough={() => setVideoBuffering(false)}
           onPlaying={(event) => {
             setVideoBuffering(false);
-            if (ambientSettings.enabled) attachVideoAudioAnalysis(event.currentTarget);
+            attachVideoAudioAnalysis(event.currentTarget);
           }}
           onSeeked={(e) => {
             setVideoBuffering(false);
